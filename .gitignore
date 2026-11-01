@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.hypothesis/
+*.sqlite3
+/var/
+.ruff_cache/

@@ -1,0 +1,11 @@
+# The EITL profile for the synthetic refunds target.
+name = "refunds"
+version = 1
+protocol_version = "0.1"
+scope_dimensions = ["region", "product"]
+patch_allowlist = ["rules/*.toml", "prompts/*.md"]
+invariants = [
+  "denial_carries_reason_code",
+  "over_cap_never_auto_approves",
+  "closed_account_never_credited",
+]

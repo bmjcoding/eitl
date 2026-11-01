@@ -1,0 +1,27 @@
+# lifecycle.yaml (normative)
+draft:
+  proposed: author approves AND check passes AND no invariant fails AND dry run attached AND conflict review recorded
+proposed:
+  validated: a validator (not the author) approves the current subject
+  draft: validator rejects with reason, OR subject changes
+  disputed: second round ends without agreement
+disputed:
+  validated: expert lead approves
+  draft: expert lead returns it
+validated:
+  in_release_candidate: periodic build includes it
+  expedited: author and validator mark it AND evidence gate passes
+  validated: cutoff passes unbuilt (rolls; dry runs marked for rebase)
+  draft: subject changes
+expedited:
+  merged: drained deploy completes
+  validated: evidence gate fails
+  draft: subject changes
+in_release_candidate:
+  merged: engineering merges the candidate
+  draft: engineering drops it with reason, OR subject changes
+merged:
+  reverted: production problem pulls it
+  superseded: a later merged ruling replaces it
+reverted: terminal
+superseded: terminal

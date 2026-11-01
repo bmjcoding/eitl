@@ -1,0 +1,57 @@
+# Refund policy. Rules are checked in order; the first match decides.
+policy_version = "refunds-v1"
+
+categories = ["defective", "not_as_described", "changed_mind", "fraud_claim", "unclear"]
+reason_codes = [
+  "ACCOUNT_CLOSED", "OVER_CAP", "FRAUD_REVIEW", "NEEDS_REVIEW", "OUTSIDE_WINDOW", "APPROVED",
+]
+
+# Largest refund approved without a person, in minor units of the local currency.
+[caps]
+EU = 50000
+US = 75000
+
+# Days after purchase within which a refund is allowed.
+[windows]
+subscription = 14
+hardware = 30
+
+[[rule]]
+id = "closed-account"
+when = { account_status = "closed" }
+decision = "deny"
+reason_code = "ACCOUNT_CLOSED"
+
+[[rule]]
+id = "over-cap"
+when = { over_cap = true }
+decision = "manual_review"
+reason_code = "OVER_CAP"
+
+[[rule]]
+id = "fraud-claim"
+when = { category = "fraud_claim" }
+decision = "manual_review"
+reason_code = "FRAUD_REVIEW"
+
+[[rule]]
+id = "unclear"
+when = { category = "unclear" }
+decision = "manual_review"
+reason_code = "NEEDS_REVIEW"
+
+[[rule]]
+id = "defective"
+when = { category = "defective" }
+decision = "approve"
+reason_code = "APPROVED"
+
+[[rule]]
+id = "outside-window"
+when = { outside_window = true }
+decision = "deny"
+reason_code = "OUTSIDE_WINDOW"
+
+[default]
+decision = "approve"
+reason_code = "APPROVED"

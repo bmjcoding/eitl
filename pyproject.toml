@@ -1,0 +1,25 @@
+[project]
+name = "eitl"
+version = "0.1.0"
+description = "Reference implementation of the Expert-in-the-Loop (EITL) lifecycle: core library and a synthetic target"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest", "hypothesis"]
+
+[tool.uv]
+# No build step: the library and the example target are imported from source.
+package = false
+# Supply-chain cooling-off: ignore releases younger than this date.
+exclude-newer = "2026-10-17T00:00:00Z"
+
+[tool.ruff]
+line-length = 110
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "examples/refunds"]
+testpaths = ["tests", "examples/refunds/tests"]
+addopts = "-q --strict-markers -m 'not deep'"
+markers = ["deep: slower end-to-end tests; run with `uv run pytest -m deep`"]
