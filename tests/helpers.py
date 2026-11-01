@@ -5,8 +5,11 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from eitl.canonical import digest
+from eitl.conformance import ConformanceReport
+from eitl.evidence import record, value_report
 from eitl.gates import Decision, GateResult
 from eitl.identity import LocalIdentities
+from eitl.plugin import PROTOCOL_VERSION
 from eitl.register import Register
 from eitl.schema import Profile
 
@@ -34,7 +37,7 @@ class SwitchGate:
     def __init__(self):
         self.decisions = {}
 
-    def evaluate(self, gate, subject):
+    def evaluate(self, gate, subject, source=None):
         decision = self.decisions.get(gate, Decision.PASS)
         return GateResult(decision, () if decision is Decision.PASS else (f"{gate} set to {decision}",))
 
@@ -49,6 +52,60 @@ class Clock:
 
 def rid() -> str:
     return str(uuid.uuid4())
+
+
+MEMBERSHIP = {"version": 0, "policy": "refunds-v1", "cases": [  # the triggering case is a member
+    {"case_id": "case_8f2c", "strata": {"region": "EU"}, "policy_stamp": "refunds-v1", "stale": False,
+     "origin": "founding"}]}
+BASE = "c0ffee"  # the main tree every ruling here is evaluated on until something merges
+
+
+def passing_report(profile: Profile) -> ConformanceReport:
+    """A conformance report as the kit writes it for a plugin that passed."""
+    return ConformanceReport("0.2", PROTOCOL_VERSION, "2", profile=profile.ref, paths_covered=["describe"])
+
+
+MAIN = "c" * 40  # source control's main commit; its tree is BASE
+
+
+class FakeShipping:
+    """A source-control boundary for register tests: commits are names, and what a
+    commit is (its tree's ref and membership) is derived here from the commit."""
+
+    def head(self, profile):
+        return MAIN
+
+    def describe(self, profile, commit):
+        return {"ref": BASE if commit == MAIN else digest(commit), "membership": MEMBERSHIP}
+
+    def build(self, register, profile, item, parent):
+        return digest(f"{parent['commit']}+{item['id']}")[7:47]
+
+    def revert(self, register, profile, ruling_id, main):
+        return digest(f"revert {ruling_id} on {main['commit']}")[7:47]
+
+    def pr(self, register, profile, rc):
+        return digest(f"pr {rc.head['commit']}")[7:47]
+
+
+def next_period(reg) -> str:
+    built = {p for (p,) in reg._db.execute("SELECT DISTINCT period FROM releases")}
+    return next(f"2026-W{w:02d}" for w in range(1, 54) if f"2026-W{w:02d}" not in built)
+
+
+def build(reg, actor="bot", period=None):
+    return reg.build_release_candidate("refunds", period or next_period(reg), actor=actor)
+
+
+def ship(reg, period):
+    """A full run of the head, its value report and the lead's review, then the merge."""
+    rc = reg.release_candidate("refunds", period)
+    run = record("release_run", {"release": {"profile": "refunds", "period": period},
+                                 "head": {k: rc.head[k] for k in ("commit", "ref")}})
+    reg.record_evidence([run, value_report(run, reg)], request_id=rid())
+    reg.review_release("refunds", period, manifest_id=digest(reg.release_review_manifest("refunds", period)),
+                       actor="lee", request_id=rid())
+    return reg.merge_release("refunds", period, actor="eng")
 
 
 def content(statement="Refunds over the regional cap route to manual review.", **over) -> dict:
@@ -92,9 +149,10 @@ def content(statement="Refunds over the regional cap route to manual review.", *
 
 
 def new_register(path=":memory:", gate=None) -> Register:
-    reg = Register(path, identities=IDENTITIES, gates=gate or SwitchGate(), clock=Clock())
-    reg.add_profile(PROFILE)
-    reg.add_profile(OTHER)
+    reg = Register(path, identities=IDENTITIES, gates=gate or SwitchGate(), clock=Clock(),
+                   shipping=FakeShipping())
+    reg.add_profile(PROFILE, passing_report(PROFILE))
+    reg.add_profile(OTHER, passing_report(OTHER))
     return reg
 
 
@@ -117,6 +175,8 @@ def drive(reg, state, *, author="ana", validator="ben", body=None, **over) -> st
         drive(reg, "merged", author=author, validator=validator, supersedes=old,
               statement="A later ruling replaces the earlier one.", body="cap = 900")
         return old
+    base = (reg.main_head("refunds") or {"ref": BASE})["ref"]
+    over.setdefault("evidence", content()["evidence"] | {"base_commit": base})
     ruling = reg.create("refunds", content(patch_body=body or rid(), **over), actor=author)
     rid_ = ruling.id
     if state == "draft":
@@ -137,10 +197,10 @@ def drive(reg, state, *, author="ana", validator="ben", body=None, **over) -> st
         sign(reg, rid_, author, "author", "expedite")
         sign(reg, rid_, validator, "validator", "expedite")
         return rid_
-    reg.build_release_candidate("refunds", "2026-W44", actor="bot")
+    period = build(reg).id.split("/")[1]
     if state == "in_release_candidate":
         return rid_
-    reg.merge(rid_, actor="eng")
+    ship(reg, period)
     if state == "merged":
         return rid_
     if state == "reverted":

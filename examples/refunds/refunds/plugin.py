@@ -23,14 +23,16 @@ from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 
+from eitl import golden
 from eitl.canonical import canonical_json, digest, digest_bytes
+from eitl.evidence import REUSE_UNAVAILABLE
 from eitl.execution import Executor, RunRequest
 from eitl.identity import EXPERTS, IdentityAdapter, UnknownIdentity
 from eitl.ids import new_id, timestamp, utc_now
 from eitl.plugin import PROTOCOL_VERSION, PluginRefused
 from eitl.schema import Profile
 
-from .policy import PUBLIC_FIELDS, SENSITIVE_FIELDS, CaseError, validate_case
+from .policy import DECISIONS, PUBLIC_FIELDS, SENSITIVE_FIELDS, CaseError, RulesError, load_rules, validate_case
 
 log = logging.getLogger("refunds.plugin")
 
@@ -44,6 +46,16 @@ MAX_PATCH_BYTES = 64 * 1024
 MAX_REPEATS = 10
 GRADED_FIELDS = ("decision", "reason_code")
 GRADER_VERSION = "exact-match-1"
+# How long a claimed attempt belongs to the worker that claimed it. After that,
+# a claim without a receipt is unknown to everyone; before it, only to its owner.
+ATTEMPT_LEASE = timedelta(seconds=120)
+TIERS = ("full", "cached")
+INVALID = "invalid_output"  # exported in place of a target value outside its enum
+# What each configured provider reports about itself: model metadata an attempt
+# writes is exported only when it is exactly this (with the configured model).
+ROUTES = {"fake-keyword": {"provider": "fake", "transport": "in-process", "route": ""},
+          "fake-noisy": {"provider": "fake", "transport": "in-process", "route": ""}}
+RUN_FIELDS = {"kind", "check_evidence_id", "case_ids", "repeats"}
 
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS blobs (digest TEXT PRIMARY KEY, data BLOB NOT NULL)",
@@ -52,9 +64,16 @@ _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS operations (
          id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE, request_digest TEXT NOT NULL,
          request TEXT NOT NULL, status TEXT NOT NULL, evidence_id TEXT, created_at TEXT NOT NULL)""",
+    # An attempt's claim (status 'started', owner, lease) and its receipt (the
+    # record) are durable: a restarted worker neither reruns a claimed attempt
+    # nor loses a recorded result. A claim with no receipt is 'unknown'.
     """CREATE TABLE IF NOT EXISTS attempts (
          operation_id TEXT NOT NULL, case_id TEXT NOT NULL, repeat INTEGER NOT NULL,
-         status TEXT NOT NULL, record TEXT, PRIMARY KEY (operation_id, case_id, repeat))""",
+         status TEXT NOT NULL, record TEXT, owner TEXT, lease_until TEXT,
+         PRIMARY KEY (operation_id, case_id, repeat))""",
+    # The same for checks submitted with an idempotency key.
+    """CREATE TABLE IF NOT EXISTS check_receipts (
+         idempotency_key TEXT PRIMARY KEY, request_digest TEXT NOT NULL, record_id TEXT)""",
     """CREATE TABLE IF NOT EXISTS grants (
          token_hash TEXT PRIMARY KEY, person TEXT NOT NULL, case_id TEXT NOT NULL,
          expires_at TEXT NOT NULL)""",
@@ -78,12 +97,16 @@ class RefundsPlugin:
         executor: Executor,
         provider: str = "fake-keyword",
         model: str = "fake-keyword-1",
+        seed: int | None = None,
         clock=utc_now,
         grant_ttl: timedelta = timedelta(minutes=15),
     ):
         self._identities = identities
         self._executor = executor
-        self._provider = {"provider": provider, "model": model}
+        # The model route; a seed selects the fake model's reproducible nondeterminism.
+        self._provider = {"provider": provider, "model": model} | (
+            {"seed": seed} if seed is not None else {})
+        self._owner = secrets.token_hex(8)  # this worker, for attempt claims
         self._clock = clock
         self._grant_ttl = grant_ttl
         self._db = sqlite3.connect(store_path, isolation_level=None, timeout=10,
@@ -96,10 +119,8 @@ class RefundsPlugin:
         files |= {path: (EITL_PACKAGE / name).read_bytes() for path, name in VENDORED.items()}
         self._source_ref = self._put_tree(files)
         raw_profile = tomllib.loads(self._file(self._source_ref, "config/eitl/profile.toml").decode())
-        self._profile = Profile(raw_profile["name"], raw_profile["version"],
-                                tuple(raw_profile["scope_dimensions"]),
-                                tuple(raw_profile["patch_allowlist"]))
-        self._invariants = tuple(raw_profile["invariants"])
+        self._profile = Profile.from_document(raw_profile)
+        self._invariants = self._profile.invariants
         self._describe = {
             "profile": {**self._profile.ref,
                         "digest": digest_bytes(self._file(self._source_ref,
@@ -109,7 +130,11 @@ class RefundsPlugin:
             "capabilities": {"determinism": "unproven", "cached_tiers": [], "agentic": False},
             "executor": executor.describe(),
             "model": dict(self._provider),
+            "grader_version": GRADER_VERSION,
         }
+
+    def close(self):
+        self._db.close()
 
     # -- storage helpers ---------------------------------------------------
 
@@ -175,9 +200,11 @@ class RefundsPlugin:
         key = {}
         for line in lines:
             entry = json.loads(line)
-            key[entry["case_id"]] = {"rev_id": entry["rev_id"], "expected": entry["expected"]}
+            key[entry["case_id"]] = {"rev_id": entry["rev_id"], "content_hash": entry["content_hash"],
+                                     "expected": entry["expected"]}
         for case_id, expected in self._db.execute("SELECT case_id, expected FROM fixtures"):
-            key[case_id] = {"rev_id": f"fixture:{case_id}", "expected": json.loads(expected)}
+            key[case_id] = {"rev_id": f"fixture:{case_id}", "content_hash": digest(json.loads(expected)),
+                            "expected": json.loads(expected)}
         return key
 
     def _case(self, case_id: str) -> dict:
@@ -196,6 +223,10 @@ class RefundsPlugin:
 
     def describe(self) -> dict:
         return json.loads(json.dumps(self._describe))
+
+    def profile(self) -> Profile:
+        """The profile as the target's repo declares it, for registration."""
+        return self._profile
 
     def get_case(self, case_id: str, *, actor: str) -> dict:
         if not self._who(actor).roles:
@@ -233,7 +264,35 @@ class RefundsPlugin:
 
     # -- check ---------------------------------------------------------------
 
-    def check(self, patches: list[dict], *, base_ref: str) -> dict:
+    def check(self, patches: list[dict], *, base_ref: str, idempotency_key: str | None = None) -> dict:
+        """With an idempotency key, the check runs once: the same key and request
+        return the recorded check, a changed request is refused, and a check
+        that started but has no receipt is unknown, never run again."""
+        if idempotency_key is None:
+            return self._check(patches, base_ref, new_id("check"))
+        _require_key(idempotency_key)
+        try:
+            request_digest = digest({"patches": patches, "base_ref": base_ref})
+        except TypeError:
+            raise PluginRefused("request", "patches are plain JSON") from None
+        with self._tx():
+            row = self._db.execute("SELECT request_digest, record_id FROM check_receipts "
+                                   "WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
+            if row is None:
+                self._db.execute("INSERT INTO check_receipts VALUES (?, ?, NULL)",
+                                 (idempotency_key, request_digest))
+        if row and row[0] != request_digest:
+            raise PluginRefused("idempotency_key_reused", "this key was used for a different request")
+        if row and row[1] is None:
+            raise PluginRefused("unknown_result", "this check started and its result was not recorded")
+        if row:
+            return self._record(row[1], "check")
+        record = self._check(patches, base_ref, f"check/{idempotency_key}")
+        self._db.execute("UPDATE check_receipts SET record_id = ? WHERE idempotency_key = ?",
+                         (record["id"], idempotency_key))
+        return record
+
+    def _check(self, patches, base_ref, run_key) -> dict:
         base = self._tree(base_ref)
         errors, files, patch_digests, kinds = [], {}, [], set()
         for patch in patches if isinstance(patches, list) else [None]:
@@ -257,7 +316,7 @@ class RefundsPlugin:
             return self._put_record("check", body)
         candidate = {p: self._blob(d) for p, d in base.items()} | files
         candidate_ref = self._put_tree(candidate)
-        fast, results = self._run_check(candidate_ref)
+        fast, results = self._run_check(candidate_ref, run_key)
         passed = all(fast.values()) and set(results) == set(self._invariants) and all(
             r["passed"] for r in results.values())
         body |= {"candidate_ref": candidate_ref, "fast_tests": fast, "invariants": results,
@@ -276,11 +335,11 @@ class RefundsPlugin:
         return {path: self._blob(key) for path, key in tree.items()
                 if path.startswith(("refunds/", "vendor/")) and path.endswith(".py")}
 
-    def _run_check(self, ref: str):
+    def _run_check(self, ref: str, run_key: str):
         """Fast tests and invariants, run from the candidate's own code in the sandbox."""
         cases = [{k: c[k] for k in PUBLIC_FIELDS} for c in self._cases(ref).values()]
         record, files = self._executor.run(RunRequest(
-            run_key=new_id("check"),
+            run_key=run_key,
             command=(sys.executable, "-I", "inputs/refunds/check_main.py"),
             inputs=self._staged_code(ref) | {
                 "rules.toml": self._file(ref, "rules/refunds.toml"),
@@ -312,11 +371,10 @@ class RefundsPlugin:
     # -- runs ----------------------------------------------------------------
 
     def submit_run(self, request: dict, *, idempotency_key: str) -> str:
-        if not isinstance(idempotency_key, str) or not 0 < len(idempotency_key) <= 128:
-            raise PluginRefused("idempotency_key", "an idempotency key is required")
-        if not isinstance(request, dict) or set(request) != {"kind", "check_evidence_id",
-                                                             "case_ids", "repeats"}:
-            raise PluginRefused("request", "request has kind, check_evidence_id, case_ids, repeats")
+        _require_key(idempotency_key)
+        if not isinstance(request, dict) or set(request) not in (RUN_FIELDS, RUN_FIELDS | {"tier"}):
+            raise PluginRefused("request", "request has kind, check_evidence_id, case_ids, repeats "
+                                           "and optionally tier")
         request_digest = digest(request)
         with self._tx():
             existing = self._db.execute(
@@ -336,7 +394,7 @@ class RefundsPlugin:
                  timestamp(self._clock())),
             )
             self._db.executemany(
-                "INSERT INTO attempts VALUES (?, ?, ?, 'pending', NULL)",
+                "INSERT INTO attempts VALUES (?, ?, ?, 'pending', NULL, NULL, NULL)",
                 [(operation_id, case_id, repeat)
                  for case_id in request["case_ids"] for repeat in range(request["repeats"])],
             )
@@ -346,6 +404,8 @@ class RefundsPlugin:
     def _validate_run(self, request):
         if request["kind"] not in ("baseline", "dry_run"):
             raise PluginRefused("request", "kind is baseline or dry_run")
+        if request.get("tier", "full") not in TIERS:
+            raise PluginRefused("request", f"tier is one of {TIERS}")
         repeats = request["repeats"]
         if not isinstance(repeats, int) or isinstance(repeats, bool) or not 1 <= repeats <= MAX_REPEATS:
             raise PluginRefused("request", f"repeats is 1 to {MAX_REPEATS}")
@@ -365,46 +425,76 @@ class RefundsPlugin:
         if not all(isinstance(c, str) and c in known for c in case_ids):
             raise PluginRefused("unknown_case", "a requested case does not exist")
 
-    def run_pending(self, limit: int | None = None) -> int:
-        """Worker step: run up to `limit` attempts. Returns how many ran."""
+    def run_pending(self, limit: int | None = None, *, operation_id: str | None = None) -> int:
+        """Worker step: run up to `limit` attempts (of one operation, if given).
+
+        Each attempt is claimed atomically before it runs, so two workers never
+        run the same one. A claim this worker left without a receipt, or any
+        claim whose lease has passed, becomes 'unknown' and is never run again.
+        Claims another live worker holds are left alone. Returns attempts run.
+        """
         ran = 0
         while limit is None or ran < limit:
-            row = self._db.execute(
-                "SELECT id, status FROM operations WHERE status IN ('queued', 'running', 'cancelling') "
-                "ORDER BY created_at, id LIMIT 1"
-            ).fetchone()
-            if not row:
+            step = self._next_step(operation_id)
+            if step is None:
                 break
-            operation_id, status = row
+            action, op, attempt = step
+            if action == "cancel":
+                self._finish_cancel(op)
+            elif action == "finish":
+                self._finish(op)
+            elif action == "lost":
+                # Claimed earlier, but its result was never stored: it may have
+                # run, so it is never run again.
+                self._attempt_unknown(op, *attempt)
+            elif self._claim(op, *attempt):
+                try:
+                    self._run_attempt(op, *attempt)
+                except Exception as exc:
+                    if self._executor.launched(_run_key(op, *attempt)):
+                        self._attempt_unknown(op, *attempt)
+                    else:
+                        # Nothing ran (a full disk while preparing, say): a visible,
+                        # retryable failure, so this operation ends and the queue
+                        # moves on. If that can't be written either, the claim stays
+                        # and becomes unknown on the next pass.
+                        self._attempt_error(op, *attempt, _describe_error(exc))
+                ran += 1
+        return ran
+
+    def _next_step(self, operation_id):
+        now = timestamp(self._clock())
+        sql = ("SELECT id, status FROM operations WHERE status IN ('queued', 'running', 'cancelling')"
+               + (" AND id = ?" if operation_id else "") + " ORDER BY created_at, id")
+        for op, status in self._db.execute(sql, (operation_id,) if operation_id else ()).fetchall():
+            open_attempts = self._db.execute(
+                "SELECT case_id, repeat, status, owner, lease_until FROM attempts "
+                "WHERE operation_id = ? AND status IN ('pending', 'started') ORDER BY case_id, repeat",
+                (op,)).fetchall()
+            live = [a for a in open_attempts if a[2] == "started" and a[3] != self._owner and a[4] > now]
             if status == "cancelling":
-                self._finish_cancel(operation_id)
+                if not live:
+                    return "cancel", op, None
                 continue
-            attempt = self._db.execute(
-                "SELECT case_id, repeat, status FROM attempts WHERE operation_id = ? "
-                "AND status IN ('pending', 'started') "
-                "ORDER BY case_id, repeat LIMIT 1", (operation_id,),
-            ).fetchone()
-            if attempt is None:
-                self._finish(operation_id)
-                continue
+            for case_id, repeat, attempt_status, *_ in open_attempts:
+                if attempt_status == "pending":
+                    return "run", op, (case_id, repeat)
+                if (case_id, repeat, attempt_status) not in [a[:3] for a in live]:
+                    return "lost", op, (case_id, repeat)
+            if not open_attempts:
+                return "finish", op, None
+        return None
+
+    def _claim(self, operation_id, case_id, repeat) -> bool:
+        """Durably claim a pending attempt before anything can run it."""
+        lease = timestamp(self._clock() + ATTEMPT_LEASE)
+        with self._tx():
             self._db.execute("UPDATE operations SET status = 'running' WHERE id = ? "
                              "AND status = 'queued'", (operation_id,))
-            case_id, repeat, attempt_status = attempt
-            if attempt_status == "started":
-                # Handed to the executor earlier, but its result was never stored:
-                # it may have run, so it is never run again.
-                self._attempt_error(operation_id, case_id, repeat, "started; result unavailable")
-                continue
-            try:
-                self._run_attempt(operation_id, case_id, repeat)
-            except Exception as exc:
-                # Infrastructure failure (a full disk, say): record it as a visible,
-                # retryable failure so this operation ends and the queue moves on.
-                # If that record can't be written either, the attempt stays
-                # 'started' and the next worker pass records it as above.
-                self._attempt_error(operation_id, case_id, repeat, _describe_error(exc))
-            ran += 1
-        return ran
+            return self._db.execute(
+                "UPDATE attempts SET status = 'started', owner = ?, lease_until = ? "
+                "WHERE operation_id = ? AND case_id = ? AND repeat = ? AND status = 'pending'",
+                (self._owner, lease, operation_id, case_id, repeat)).rowcount == 1
 
     def _run_attempt(self, operation_id, case_id, repeat):
         request = json.loads(self._db.execute(
@@ -413,65 +503,74 @@ class RefundsPlugin:
         ref = check["candidate_ref"]
         if self._execution(ref)["execution_digest"] != check["execution_digest"]:
             # Never run under a different runtime or model route than was checked.
-            self._db.execute(
-                "UPDATE attempts SET status = 'failed', record = ? WHERE operation_id = ? "
-                "AND case_id = ? AND repeat = ?",
-                (canonical_json({"case_id": case_id, "repeat": repeat, "status": "stale_check",
-                                 "files": {}, "model": [], "counts_for_approval": False}).decode(),
-                 operation_id, case_id, repeat))
+            self._store_attempt(operation_id, case_id, repeat, "stale_check", {
+                "case_id": case_id, "repeat": repeat, "status": "stale_check", "files": {},
+                "model": [], "counts_for_approval": False})
             return
         case = self._cases(ref)[case_id]
+        run_key = _run_key(operation_id, case_id, repeat)
+        idempotency_key = self._db.execute(
+            "SELECT idempotency_key FROM operations WHERE id = ?", (operation_id,)).fetchone()[0]
         run = RunRequest(
-            run_key=f"{operation_id}/{case_id}/{repeat}",
+            run_key=run_key,
             command=(sys.executable, "-I", "inputs/refunds/attempt.py"),
             inputs=self._staged_code(ref) | {
                 "case.json": canonical_json(case),
                 "rules.toml": self._file(ref, "rules/refunds.toml"),
                 "prompt.md": self._file(ref, "prompts/classify.md"),
-                "run.json": canonical_json(self._provider),
+                # A seeded model draws per attempt, reproducibly: the draw is named
+                # by the submission's idempotency key, the case and the repeat.
+                "run.json": canonical_json(self._provider | (
+                    {"draw": f"{idempotency_key}/{case_id}/{repeat}"} if "seed" in self._provider
+                    else {})),
             },
             labels={"operation": operation_id, "case": case_id, "repeat": str(repeat)},
         )
-        # Durably mark the attempt started before it can run, so a lost result
-        # is never mistaken for work that hasn't happened.
-        self._db.execute("UPDATE attempts SET status = 'started' WHERE operation_id = ? "
-                         "AND case_id = ? AND repeat = ? AND status = 'pending'",
-                         (operation_id, case_id, repeat))
         record, files = self._executor.run(run)
-        stored = {path: self._put_blob(data) for path, data in files.items()}
-        run_record = self._put_record("run_record", record.as_dict())
         usage = json.loads(files.get("out/model_calls.json", b"[]"))
-        attempt = {
-            "case_id": case_id,
-            "repeat": repeat,
-            "status": record.status,
-            "sandbox_id": record.sandbox_id,
-            "substrate": record.substrate,
-            "per_run_isolation": record.per_run_isolation,
-            "run_record_id": run_record["id"],
-            "output_digest": stored.get("out/decision.json"),
-            "effects_digest": record.effects_digest,
-            "files": stored,
-            "model": [{k: u.get(k) for k in ("provider", "model", "transport", "route",
-                                             "input_tokens", "output_tokens", "latency_ms")}
-                      for u in usage],
-            "counts_for_approval": record.status == "succeeded",
-        }
-        self._db.execute(
-            "UPDATE attempts SET status = ?, record = ? WHERE operation_id = ? AND case_id = ? "
-            "AND repeat = ?",
-            (record.status, canonical_json(attempt).decode(), operation_id, case_id, repeat),
-        )
+        with self._tx():  # the receipt: captured files, run record and result together
+            stored = {path: self._put_blob(data) for path, data in files.items()}
+            run_record = self._put_record("run_record", record.as_dict())
+            self._store_attempt(operation_id, case_id, repeat, record.status, {
+                "case_id": case_id,
+                "repeat": repeat,
+                "status": record.status,
+                "sandbox_id": record.sandbox_id,
+                "substrate": record.substrate,
+                "per_run_isolation": record.per_run_isolation,
+                "run_record_id": run_record["id"],
+                "inputs_digest": digest(record.input_digests),
+                "output_digest": stored.get("out/decision.json"),
+                "effects_digest": record.effects_digest,
+                "files": stored,
+                "model": [self._usage(u) for u in usage if isinstance(u, dict)],
+                "counts_for_approval": record.status == "succeeded",
+            })
         log.info("attempt %s %s", run.run_key, record.status)
 
-    def _attempt_error(self, operation_id, case_id, repeat, error: str):
-        record = {"case_id": case_id, "repeat": repeat, "status": "error", "error": error,
-                  "retryable": True, "files": {}, "model": [], "counts_for_approval": False}
+    def _store_attempt(self, operation_id, case_id, repeat, status, attempt):
+        # Only this worker's live claim takes the receipt; a late result after
+        # the claim became unknown doesn't rewrite it (its run record is kept).
         self._db.execute(
-            "UPDATE attempts SET status = 'error', record = ? WHERE operation_id = ? "
+            "UPDATE attempts SET status = ?, record = ? WHERE operation_id = ? AND case_id = ? "
+            "AND repeat = ? AND status = 'started' AND owner = ?",
+            (status, canonical_json(attempt).decode(), operation_id, case_id, repeat, self._owner))
+
+    def _attempt_error(self, operation_id, case_id, repeat, error: str):
+        self._close_attempt(operation_id, case_id, repeat, "error", error, True)
+
+    def _attempt_unknown(self, operation_id, case_id, repeat):
+        self._close_attempt(operation_id, case_id, repeat, "unknown", "started; result unavailable",
+                            False)
+
+    def _close_attempt(self, operation_id, case_id, repeat, status, error, retryable):
+        record = {"case_id": case_id, "repeat": repeat, "status": status, "error": error,
+                  "retryable": retryable, "files": {}, "model": [], "counts_for_approval": False}
+        self._db.execute(
+            "UPDATE attempts SET status = ?, record = ? WHERE operation_id = ? "
             "AND case_id = ? AND repeat = ? AND status IN ('pending', 'started')",
-            (canonical_json(record).decode(), operation_id, case_id, repeat))
-        log.warning("attempt %s/%s/%s failed: %s", operation_id, case_id, repeat, error)
+            (status, canonical_json(record).decode(), operation_id, case_id, repeat))
+        log.warning("attempt %s/%s/%s %s: %s", operation_id, case_id, repeat, status, error)
 
     def _finish(self, operation_id):
         request = json.loads(self._db.execute(
@@ -488,6 +587,7 @@ class RefundsPlugin:
             "execution_digest": check["execution_digest"],
             "executor": self._executor.describe(),
             "model_requested": self._provider,
+            "reuse": _reuse(request),
             "attempts": attempts,
         })
         status = "succeeded" if all(a["status"] == "succeeded" for a in attempts) else "failed"
@@ -498,18 +598,25 @@ class RefundsPlugin:
 
     def _finish_cancel(self, operation_id):
         with self._tx():
+            # Claims this worker left without a receipt may have run: unknown, not cancelled.
+            self._db.execute("UPDATE attempts SET status = 'unknown' WHERE operation_id = ? "
+                             "AND status = 'started'", (operation_id,))
             self._db.execute("UPDATE attempts SET status = 'cancelled' WHERE operation_id = ? "
-                             "AND status IN ('pending', 'started')", (operation_id,))
+                             "AND status = 'pending'", (operation_id,))
             self._db.execute("UPDATE operations SET status = 'cancelled' WHERE id = ? "
                              "AND status = 'cancelling'", (operation_id,))
         log.info("operation %s cancelled", operation_id)
 
     def _attempts(self, operation_id) -> list[dict]:
-        out = []
-        for case_id, repeat, status, record in self._db.execute(
-            "SELECT case_id, repeat, status, record FROM attempts WHERE operation_id = ? "
+        """Attempt receipts. A claim whose lease has passed with no receipt reads
+        as unknown, to everyone, before any worker records it so."""
+        now, out = timestamp(self._clock()), []
+        for case_id, repeat, status, record, lease_until in self._db.execute(
+            "SELECT case_id, repeat, status, record, lease_until FROM attempts WHERE operation_id = ? "
             "ORDER BY case_id, repeat", (operation_id,),
         ):
+            if status == "started" and lease_until and lease_until <= now:
+                status = "unknown"
             out.append(json.loads(record) if record else {
                 "case_id": case_id, "repeat": repeat, "status": status,
                 "counts_for_approval": False})
@@ -517,7 +624,7 @@ class RefundsPlugin:
 
     def get_operation(self, operation_id: str) -> dict:
         row = self._db.execute(
-            "SELECT status, evidence_id, request_digest FROM operations WHERE id = ?",
+            "SELECT status, evidence_id, request_digest, request FROM operations WHERE id = ?",
             (operation_id,),
         ).fetchone()
         if not row:
@@ -530,7 +637,7 @@ class RefundsPlugin:
             "evidence_id": row[1],
             "request_digest": row[2],
             "attempts": attempts,
-            "reuse": [{"tier": "full", "decision": "no reuse: every attempt ran"}],
+            "reuse": _reuse(json.loads(row[3])),
         }
 
     def cancel(self, operation_id: str) -> dict:
@@ -563,15 +670,21 @@ class RefundsPlugin:
                     outcome = "undecided"
                 else:
                     outcome = "pass" if actual.get(name) == expected["expected"][name] else "fail"
+                # Graded fields are enum codes, so the delta can travel with the grade.
                 results.append({"case_id": attempt["case_id"], "repeat": attempt["repeat"],
                                 "field": name, "result": outcome,
-                                "rev_id": expected["rev_id"] if expected else None})
+                                "rev_id": expected["rev_id"] if expected else None,
+                                "expected_value": expected["expected"][name] if expected else None,
+                                "actual_value": self._export(evidence["source_ref"], name, actual)})
         record = self._put_record("grading", {
             "operation_id": operation_id,
             "evidence_id": evidence["id"],
             "answer_key_ref": ref,
             "answer_key_digest": digest({c: v["expected"] for c, v in sorted(key.items())}),
             "grader_version": GRADER_VERSION,
+            "expected_revisions": {
+                c: {"rev_id": key[c]["rev_id"], "content_hash": key[c]["content_hash"]}
+                for c in sorted({a["case_id"] for a in evidence["attempts"]}) if c in key},
             "results": results,
         })
         log.info("graded %s as %s", operation_id, record["id"])
@@ -586,10 +699,112 @@ class RefundsPlugin:
                 return [{"grading_id": record["id"], **r} for r in mine]
         return []
 
+    def materialise_revision(self, manifest: dict, value: dict, *, answer_key_ref: str,
+                             signatures: list[dict]) -> dict:
+        """Write exactly one signed expected-value revision into the answer key.
+
+        The result is a new tree that differs from `answer_key_ref` only in that
+        case's answer key line, stamped with the ruling and policy version. It is
+        digest-addressed, so materialising again returns the same ref, and a value
+        whose hash isn't the one signed is refused. Reverting the line returns the
+        original tree, so the case grades against its previous expected value.
+
+        It is refused without the author's and a different expert's signatures,
+        and unless the value is a complete expected answer: every graded field,
+        each a value the target can produce.
+        """
+        regressions = manifest.get("regressions") if isinstance(manifest, dict) else None
+        if not isinstance(regressions, list) or len(regressions) != 1:
+            raise PluginRefused("batch", "one regression per revision")
+        signers = {}
+        for sig in signatures if isinstance(signatures, list) else []:
+            try:
+                expert = self._who(sig["person"]).has(*EXPERTS)
+            except (PluginRefused, KeyError, TypeError):
+                expert = False
+            if expert:
+                signers[sig["capacity"]] = sig["person"]
+        if set(signers) != {"author", "validator"} or signers["author"] == signers["validator"]:
+            raise PluginRefused("unsigned_revision", "an expected value changes only after two signatures")
+        if not isinstance(value, dict) or set(value) != set(GRADED_FIELDS) or not (
+                self._valid(answer_key_ref, "decision", value["decision"])
+                and self._valid(answer_key_ref, "reason_code", value["reason_code"])):
+            raise PluginRefused("incomplete_revision", "a revision is one complete expected answer")
+        if not isinstance(value, dict) or digest(value) != manifest["new_content_hash"]:
+            raise PluginRefused("changed_revision", "the value is not the one that was signed")
+        case_id = regressions[0]["case_id"]
+        rev_id = "rev_" + manifest["id"].removeprefix("sha256:")[:16]
+        tree = self._tree(answer_key_ref)
+        lines = self._blob(tree["expected/answer_key.jsonl"]).decode().splitlines()
+        entries = [json.loads(line) for line in lines]
+        (entry,) = [e for e in entries if e["case_id"] == case_id] or [None]
+        if entry is None or entry["rev_id"] != manifest["old"]["rev_id"] or (
+                entry["content_hash"] != manifest["old"]["content_hash"]):
+            raise PluginRefused("stale_revision", "the answer key moved since the revision was proposed")
+        new = {"case_id": case_id, "rev_id": rev_id, "content_hash": digest(value), "expected": value,
+               "ruling_id": manifest["ruling_id"], "policy_version": manifest["policy_version"],
+               "supersedes": entry["rev_id"]}
+        text = "".join(json.dumps(new if e is entry else e, sort_keys=True) + "\n" for e in entries)
+        ref = self._put_tree({p: self._blob(d) for p, d in tree.items()}
+                             | {"expected/answer_key.jsonl": text.encode()})
+        log.info("materialised %s", rev_id)
+        return {"rev_id": rev_id, "content_hash": new["content_hash"], "answer_key_ref": ref,
+                "reverts_to": answer_key_ref}
+
+    def _usage(self, u: dict) -> dict:
+        """Model usage an attempt reported. The target wrote it, so each id is
+        exported only if it is exactly the route this plugin configured; counts
+        only if they are counts. Anything else is INVALID here (the raw file stays
+        in the plugin's captured artifacts)."""
+        expected = ROUTES.get(self._provider["provider"], {}) | {"model": self._provider["model"]}
+        out = {k: u.get(k) if k in expected and u.get(k) == expected[k] else INVALID
+               for k in ("provider", "model", "transport", "route")}
+        for k in ("input_tokens", "output_tokens", "latency_ms"):
+            v = u.get(k)
+            out[k] = v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 2**31 else None
+        return out
+
+    def _valid(self, ref: str, field: str, value) -> bool:
+        if field == "decision":
+            return value in DECISIONS
+        try:
+            return value in load_rules(self._file(ref, "rules/refunds.toml").decode()).reason_codes
+        except (RulesError, UnicodeDecodeError):
+            return False
+
+    def _export(self, ref: str, field: str, actual):
+        """A graded field leaves the plugin only as a value the target's own rules
+        allow; anything else is exported as INVALID (the raw output stays in the
+        plugin's captured files, referenced by the attempt's output digest)."""
+        if actual is None:
+            return None
+        value = actual.get(field) if isinstance(actual, dict) else None
+        return value if self._valid(ref, field, value) else INVALID
+
     def get_golden(self, ref: str) -> dict:
-        golden = tomllib.loads(self._file(ref, "config/eitl/golden.toml").decode())
-        return {"ref": ref, "version": golden["version"], "status": golden["status"],
-                "cases": golden["cases"]}
+        """Membership at a ref. Read only: no operation here writes it; it changes
+        only by a commit in the target's repo."""
+        try:
+            membership = golden.parse(self._file(ref, "config/eitl/golden.toml").decode())
+        except (ValueError, UnicodeDecodeError):
+            raise PluginRefused("golden", "the membership file is malformed") from None
+        return {"ref": ref, **membership}
+
+    # -- source control ------------------------------------------------------
+    # Trees move between this store and the target's repository as git objects.
+    # Writing objects changes nothing: only a ref moving does, and the platform
+    # does that, through a governed release.
+
+    def export_tree(self, ref: str, repo) -> str:
+        """Write a tree's files into the repository's object store; its git tree id."""
+        return repo.tree({path: repo.blob(self._blob(key)) for path, key in self._tree(ref).items()})
+
+    def import_tree(self, repo, commit: str) -> str:
+        """The ref of a commit's tree, stored here so checks and runs can use it."""
+        files = repo.files(commit)
+        blobs = repo.read_blobs(files.values())
+        with self._tx():
+            return self._put_tree({path: blobs[sha] for path, sha in files.items()})
 
     # -- conformance fixtures (used only by the conformance kit's harness) ----
 
@@ -636,6 +851,22 @@ class RefundsPlugin:
         for (record,) in self._db.execute("SELECT record FROM attempts WHERE record IS NOT NULL"):
             count += len(json.loads(record)["model"])
         return count
+
+
+def _reuse(request: dict) -> list[dict]:
+    """Every tier runs full here: this plugin never demonstrates valid reuse."""
+    tier = request.get("tier", "full")
+    return [{"tier_requested": tier, "tier_run": "full",
+             "decision": "no reuse: every attempt ran" if tier == "full" else REUSE_UNAVAILABLE}]
+
+
+def _run_key(operation_id, case_id, repeat) -> str:
+    return f"{operation_id}/{case_id}/{repeat}"
+
+
+def _require_key(key):
+    if not isinstance(key, str) or not 0 < len(key) <= 128:
+        raise PluginRefused("idempotency_key", "an idempotency key is required")
 
 
 def _describe_error(exc: Exception) -> str:

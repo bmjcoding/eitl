@@ -9,3 +9,35 @@ invariants = [
   "over_cap_never_auto_approves",
   "closed_account_never_credited",
 ]
+
+# The evaluation policy. Naming k_rule ratifies the spec's default rule
+# (k = 1 after three identical baseline repeats, else k = 5, then 10); its
+# thresholds are constants in the platform, not settings here.
+[evaluation]
+version = "refunds-eval-1"
+k_rule = "eitl-v0.1"
+# The tripwire watches the share of each decision, every matched case weighted
+# equally, against this many percentage points.
+tripwire_outcome = "decision"
+tripwire_max_shift_pct = 10
+max_evidence_age_days = 30
+
+[[evaluation.criteria]]
+id = "decision"
+role = "required"
+definition = "expected_answer"
+evidence = "final_answer"
+scope = "case"
+acceptance = "equal to the approved expected decision"
+repeats = 3
+min_cases = 1
+
+[[evaluation.criteria]]
+id = "reason_code"
+role = "required"
+definition = "expected_answer"
+evidence = "final_answer"
+scope = "case"
+acceptance = "equal to the approved expected reason code"
+repeats = 3
+min_cases = 1

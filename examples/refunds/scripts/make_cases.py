@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(1, str(ROOT.parents[1] / "src"))
 
 from eitl.canonical import digest  # noqa: E402
+from eitl.golden import render  # noqa: E402
 from refunds.policy import decide, load_rules  # noqa: E402
 
 MESSAGES = {
@@ -122,25 +123,10 @@ def main():
         "".join(json.dumps(c, sort_keys=True) + "\n" for c in cases))
     (ROOT / "expected/answer_key.jsonl").write_text(
         "".join(json.dumps(a, sort_keys=True) + "\n" for a in answer_key))
-    lines = [
-        "# Golden membership: references only, never values.",
-        "# Founding adoption (three signatures including the expert lead) comes with",
-        "# golden governance; until then this set is unadopted.",
-        "version = 0",
-        'status = "unadopted"',
-        "",
-    ]
-    for case in cases:
-        lines += [
-            "[[cases]]",
-            f'case_id = "{case["case_id"]}"',
-            f'strata = {{ region = "{case["region"]}", product = "{case["product"]}" }}',
-            f'policy_stamp = "{rules.policy_version}"',
-            "stale = false",
-            'origin = "founding"',
-            "",
-        ]
-    (ROOT / "config/eitl/golden.toml").write_text("\n".join(lines))
+    founding = {"version": 0, "policy": rules.policy_version, "cases": [
+        {"case_id": case["case_id"], "strata": {"region": case["region"], "product": case["product"]},
+         "policy_stamp": rules.policy_version, "stale": False, "origin": "founding"} for case in cases]}
+    (ROOT / "config/eitl/golden.toml").write_text(render(founding))
 
 
 if __name__ == "__main__":

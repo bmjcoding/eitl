@@ -79,6 +79,10 @@ class Executor(Protocol):
         """Run once per run_key; returns the record and the captured files."""
         ...
 
+    def launched(self, run_key: str) -> bool:
+        """Whether this run key was launched, so an error may follow real effects."""
+        ...
+
 
 class LocalExecutor:
     substrate = "local-subprocess"
@@ -87,6 +91,7 @@ class LocalExecutor:
     def __init__(self, root: str | os.PathLike | None = None):
         self._root = Path(root) if root else None
         # Run keys only: captured files go to the caller and are not kept here.
+        # Durable claims and receipts are the caller's (the plugin's store).
         self._used_keys: set[str] = set()
 
     def describe(self) -> dict:
@@ -98,6 +103,9 @@ class LocalExecutor:
             # The runtime that executes attempts; a container substrate reports an image digest.
             "runtime": f"{sys.implementation.name} {sys.version}",
         }
+
+    def launched(self, run_key: str) -> bool:
+        return run_key in self._used_keys
 
     def run(self, request: RunRequest) -> tuple[RunRecord, dict[str, bytes]]:
         """A run key executes at most once.
