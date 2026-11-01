@@ -1,355 +1,354 @@
-# Golden membership: references only, never values.
-# Founding adoption (three signatures including the expert lead) comes with
-# golden governance; until then this set is unadopted.
+# Golden membership: references only, never values. Changed only by a
+# governed change shipped through a release.
 version = 0
-status = "unadopted"
+policy = "refunds-v1"
 
 [[cases]]
 case_id = "case_001"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_002"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_003"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_004"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_005"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_006"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_007"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_008"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_009"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_010"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_011"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_012"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_013"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_014"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_015"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_016"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_017"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_018"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_019"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_020"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_021"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_022"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_023"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_024"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_025"
-strata = { region = "EU", product = "subscription" }
+strata = { product = "subscription", region = "EU" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_026"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_027"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_028"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_029"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_030"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_031"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_032"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_033"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_034"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_035"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_036"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_037"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_038"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_039"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_040"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_041"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_042"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_043"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_044"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_045"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_046"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_047"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_048"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_049"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"
 
 [[cases]]
 case_id = "case_050"
-strata = { region = "US", product = "hardware" }
+strata = { product = "hardware", region = "US" }
 policy_stamp = "refunds-v1"
 stale = false
 origin = "founding"

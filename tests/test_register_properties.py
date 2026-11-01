@@ -18,7 +18,7 @@ from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
 from eitl import lifecycle
 from eitl.gates import Decision
 from eitl.register import Refused
-from helpers import SwitchGate, content, new_register
+from helpers import SwitchGate, build, content, new_register, ship
 
 LC = lifecycle.load()
 ACTORS = st.sampled_from(["ana", "ben", "lee", "eng", "bot", "out", "ana@sso", "nobody"])
@@ -92,18 +92,31 @@ class RegisterMachine(RuleBasedStateMachine):
 
     @rule(actor=ACTORS)
     def build(self, actor):
-        self._try(lambda: self.reg.build_release_candidate("refunds", "2026-W44", actor=actor))
+        self._try(lambda: build(self.reg, actor=actor))
 
     @rule(actor=ACTORS)
     def roll(self, actor):
         self._try(lambda: self.reg.roll_cutoff("refunds", actor=actor))
 
     @rule(ruling=rulings, actor=ACTORS,
-          action=st.sampled_from(["drop", "merge", "complete_expedited", "revert"]))
+          action=st.sampled_from(["drop", "merge", "check_expedite", "complete_expedited", "revert"]))
     def ship(self, ruling, actor, action):
-        method = getattr(self.reg, action)
-        kwargs = {"reason": "because"} if action in ("drop", "revert") else {}
-        self._try(lambda: method(ruling, actor=actor, **kwargs))
+        calls = {
+            "drop": lambda: self.reg.drop(ruling, actor=actor, reason="because"),
+            "merge": lambda: self.reg.merge_release("refunds", self._open() or "2026-W01", actor=actor),
+            "check_expedite": lambda: self.reg.check_expedite(ruling, actor=actor, serving="c" * 40),
+            "complete_expedited": lambda: self.reg.complete_expedited(ruling, actor=actor,
+                                                                      deploy_key="eitl-none"),
+            "revert": lambda: self.reg.revert(ruling, actor=actor, reason="because"),
+        }
+        self._try(calls[action])
+
+    def _open(self):
+        for (period,) in self.reg._db.execute("SELECT DISTINCT period FROM releases WHERE period <> 'main'"):
+            rc = self.reg.release_candidate("refunds", period)
+            if rc.items and not rc.merged:
+                return period
+        return None
 
     @rule(ruling=rulings, validator=st.sampled_from(["ben", "lee"]),
           steps=st.lists(st.sampled_from(["approve", "reject", "expedite"]), min_size=1, max_size=8))
@@ -129,9 +142,9 @@ class RegisterMachine(RuleBasedStateMachine):
                 ruling, subject_id=r.subject_id, capacity="lead",
                 decision="approve" if step == "approve" else "return", actor="lee",
                 request_id=str(uuid.uuid4()), reason="because"),
-            "validated": lambda: self.reg.build_release_candidate("refunds", "2026-W44", actor="bot"),
-            "expedited": lambda: self.reg.complete_expedited(ruling, actor="bot"),
-            "in_release_candidate": lambda: self.reg.merge(ruling, actor="eng"),
+            "validated": lambda: build(self.reg),
+            "expedited": lambda: self.reg.check_expedite(ruling, actor="bot", serving="c" * 40),
+            "in_release_candidate": lambda: ship(self.reg, self._open()),
             "merged": lambda: self.reg.revert(ruling, actor="eng", reason="because"),
         }
         if r.state == "validated" and step == "expedite":

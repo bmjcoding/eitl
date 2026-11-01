@@ -25,8 +25,9 @@ def test_eitl_11_delete_and_rewrite_are_refused_in_every_state(reg, state):
             continue  # nothing stored yet, so nothing to delete
         with pytest.raises(sqlite3.DatabaseError, match="append-only"):
             reg._db.execute(f"DELETE FROM {table}")
+        column = reg._db.execute(f"PRAGMA table_info({table})").fetchone()[1]
         with pytest.raises(sqlite3.DatabaseError, match="append-only"):
-            reg._db.execute(f"UPDATE {table} SET rowid = rowid")
+            reg._db.execute(f"UPDATE {table} SET {column} = {column}")
     assert reg.get(ruling_id) == before
 
 

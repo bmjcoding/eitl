@@ -24,7 +24,7 @@ def main() -> int:
     case = validate_case(json.loads((STAGED / "case.json").read_text("utf-8")))
     rules = load_rules((STAGED / "rules.toml").read_text("utf-8"))
     template = (STAGED / "prompt.md").read_text("utf-8")
-    provider = PROVIDERS[run["provider"]]()
+    provider = PROVIDERS[run["provider"]](run.get("draw", ""))
 
     outcome, usage, effects = handle(case, rules, template, provider, run["model"])
 

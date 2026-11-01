@@ -97,10 +97,13 @@ def test_patches_that_do_not_apply_are_refused_by_check(plugin, change, error):
 def test_golden_membership_cannot_be_written_through_the_plugin(plugin):
     public = {n for n in dir(RefundsPlugin) if not n.startswith("_")}
     extras = public - set(OPERATIONS)
+    # materialise_revision writes expected values (signed revisions), never membership;
+    # export_tree writes inert git objects, never a ref.
     assert extras == {"run_pending", "model_calls", "conformance_load_fixtures",
-                      "conformance_remove_fixtures"}
+                      "conformance_remove_fixtures", "materialise_revision", "profile",
+                      "close", "export_tree", "import_tree"}
     golden = plugin.get_golden(plugin.describe()["source_ref"])
-    assert len(golden["cases"]) == 50 and golden["status"] == "unadopted"
+    assert len(golden["cases"]) == 50 and golden["version"] == 0
     assert "message" not in json.dumps(golden)
 
 
@@ -215,7 +218,9 @@ def test_a_failed_write_after_an_attempt_ran_never_runs_it_twice(make_plugin):
     with patch.object(RefundsPlugin, "_put_blob", full_once):
         plugin.run_pending()
 
-    assert [a["status"] for a in plugin.get_operation(first)["attempts"]] == ["error"]
+    # The process ran, so a lost result is unknown: never rerun, never counted.
+    (lost,) = plugin.get_operation(first)["attempts"]
+    assert (lost["status"], lost["counts_for_approval"]) == ("unknown", False)
     assert plugin.get_operation(first)["status"] == "failed"
     assert plugin.get_operation(second)["status"] == "succeeded"
     assert executor.completed == 2  # one run per operation; the first was not rerun
@@ -228,7 +233,7 @@ class _FullDisk:
         self._connection = connection
 
     def execute(self, sql, *args):
-        if "UPDATE attempts SET status = 'error'" in sql:
+        if sql.startswith("UPDATE attempts SET status = ?, record = ?") and "'pending'" in sql:
             raise sqlite3.OperationalError("database or disk is full")
         return self._connection.execute(sql, *args)
 
@@ -272,6 +277,6 @@ def test_an_attempt_whose_result_and_error_were_both_lost_is_never_run_again(mak
     assert launched == [0, 0]  # one process per operation: the first never ran twice
     (lost,) = plugin.get_operation(first)["attempts"]
     assert (lost["status"], lost["error"], lost["counts_for_approval"]) == (
-        "error", "started; result unavailable", False)
+        "unknown", "started; result unavailable", False)
     assert plugin.get_operation(first)["status"] == "failed"
     assert plugin.get_operation(second)["status"] == "succeeded"

@@ -7,7 +7,7 @@ from eitl.canonical import canonical_json, digest
 from eitl.gates import NoEvidence
 from eitl.register import Refused, Register
 from eitl.schema import readiness_errors
-from helpers import IDENTITIES, PROFILE, content, drive, new_register, sign
+from helpers import IDENTITIES, PROFILE, content, drive, new_register, passing_report, ship, sign
 
 
 def test_canonical_json_is_order_independent_and_refuses_floats():
@@ -64,7 +64,7 @@ def test_readiness_enforces_profile_allowlist_scope_confirmation_and_dry_run(cha
 
 def test_with_no_evidence_source_nothing_leaves_draft():
     reg = Register(":memory:", identities=IDENTITIES, gates=NoEvidence())
-    reg.add_profile(PROFILE)
+    reg.add_profile(PROFILE, passing_report(PROFILE))
     ruling = reg.create("refunds", content(), actor="ana")
     with pytest.raises(Refused, match="undecided"):
         sign(reg, ruling.id, "ana", "author", "approve")
@@ -81,7 +81,7 @@ def test_a_register_refuses_to_open_under_a_different_lifecycle(tmp_path):
 def test_profile_versions_are_immutable(reg):
     from eitl.schema import Profile
     with pytest.raises(Refused, match="profile_immutable"):
-        reg.add_profile(Profile("refunds", 1, ("region",), ("**",)))
+        reg.add_profile(Profile("refunds", 1, ("region",), ("**",)), passing_report(PROFILE))
 
 
 def test_engineers_cannot_author(reg):
@@ -93,9 +93,10 @@ def test_merging_requires_engineering_and_the_merge_gate(reg, gate):
     from eitl.gates import Decision
     ruling_id = drive(reg, "in_release_candidate")
     with pytest.raises(Refused, match="role"):
-        reg.merge(ruling_id, actor="lee")
+        reg.merge_release("refunds", "2026-W01", actor="lee")
     gate.decisions["merge"] = Decision.UNDECIDED
     with pytest.raises(Refused, match="gate"):
-        reg.merge(ruling_id, actor="eng")
+        ship(reg, "2026-W01")
     gate.decisions["merge"] = Decision.PASS
-    assert reg.merge(ruling_id, actor="eng").state == "merged"
+    reg.merge_release("refunds", "2026-W01", actor="eng")
+    assert reg.get(ruling_id).state == "merged"

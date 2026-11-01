@@ -5,8 +5,11 @@ Specification** (draft v0.1). EITL turns a domain expert's judgment about an AI 
 output into a reviewed, tested, revertible change to that system. The core rule: a
 ruling ships only after a second expert validates it against frozen evidence.
 
-This repository has the spec's first two build steps. Everything runs on one machine
-against a synthetic target with fake data. No model is called.
+This repository has the spec's first four build steps, plus durable execution on
+Temporal. Everything runs on one machine against a synthetic target with fake data. A
+local bare git repository stands in for source control and a local coordinator for the
+target's deploys. No model is called: the target's model and the reviewer judge are
+fakes behind the `ModelProvider` interface.
 
 ## What's built
 
@@ -20,7 +23,7 @@ A pure library with no I/O beyond its SQLite store.
 | `lifecycle.py` | A strict loader for exactly that file's shape. It refuses duplicate keys, tabs and anything else ambiguous. |
 | `schema.py` | Profiles, the ruling schema, and approval subject manifests. Shape is checked on every write; readiness is checked before a ruling can leave draft. |
 | `canonical.py` | Canonical JSON and `sha256:` digests. `approval_subject_id = sha256(canonical_json(manifest))`. |
-| `register.py` | The register: rulings, versions, subjects, signatures, transitions and release candidates. |
+| `register.py` | The register: rulings, versions, subjects, signatures and transitions; from step 4 also golden governance, release candidates and main's head. |
 | `identity.py` | The identity adapter interface plus a local development adapter. Comparisons use the resolved *person*, never the login. |
 | `gates.py` | Evidence gates. The register asks and the evidence layer (step 3) answers. Only `pass` proceeds. |
 
@@ -93,6 +96,132 @@ should carry that `execution_digest`, so approvals bind it through the subject.
 Fixture data is fake throughout. Names are `Test Customer NNN` and emails are on
 `example.test`.
 
+### Step 3: evidence (`src/eitl/evidence.py`, `evaluation.py`, `ledger.py`, `effects.py`)
+
+| Piece | What it is |
+|---|---|
+| Evaluation policy | In the profile (`[evaluation]` in `profile.toml`): criteria with id, role, definition, evidence, scope, acceptance, repeats and coverage. Naming `k_rule = "eitl-v0.1"` ratifies the spec's rule; its thresholds are constants in `evidence.py`. A required criterion whose definition is `pending` can't establish readiness. |
+| Classification | `classify()`: k = 1 only after three identical baseline repeats, which support (never prove) determinism; otherwise k = 5 per arm, a difference of 3 classifies, a difference of at most 1 with both arms at 4+ or 1- is unchanged; otherwise both arms extend to k = 10 (4 classifies; at most 1 with 9+ or 1- is unchanged); otherwise undecided. An attempt that errored, timed out or was lost counts neither way, and each distinct execution (operation, case, repeat, criterion) counts once: a repeated reference or a regrade never adds a repeat. |
+| Baselines and arms | Records whose id is the digest of the reference execution, every attempt and its inputs digest, the expected-answer revisions, the grader, the evaluation policy, and the effects that submitted its operations (found in the ledger, not supplied), so different grading criteria never share an id. Each operation appears once, graded once. A completed, compatible baseline is reused only while every effect behind it is settled. |
+| Noise floor | The reference against itself (`NoiseFloor`). A criterion that classifies anything but unchanged or undecided against itself is unstable: it can still block (a regression stays a regression) but never establishes anything. The fake model has a seeded nondeterministic mode (`fake-noisy`) for this. |
+| Reviewer | An LLM judge behind `ModelProvider` labels each regressed case intended, real or cannot_judge, citing the delta, the expected answer's lineage and the ruling's scope. Labels stay withheld until a passing evaluation (zero real-called-intended, no missing labels) is bound to its model, prompt and version. |
+| Signing away and golden rewrites | People's decisions about evidence are register commands: an expert adjudicates only a cannot_judge label; the ruling's author, then a different expert, sign a proposed revision manifest for exactly one case, covering every criterion that regressed there. The register derives what the signature authorises from the manifest's own evaluation (same ruling, both arms, the expected answer graded against, the complete regressed criterion set, and the label from that evaluation's reviewer record or an adjudication in it), never from a reference the manifest supplies. The plugin then materialises exactly that revision, only with both signatures, as a new answer-key tree (digest-addressed, refused on changed bytes or an incomplete answer); both arms are regraded from retained artifacts, and the regrade derives which expected answers changed and refuses any not signed for this evaluation; pinning the result is a new subject, back in draft. A `real` regression can't be signed away. Reverting the revision's tree change makes the case grade against its old expected value. |
+| Cached tiers | Always full: a request for `cached` runs every attempt and records "reuse unavailable: dependencies not demonstrated". |
+| `EvidenceGate` | Replaces `NoEvidence`. It resolves every id a subject pins, recomputes classification from the grading records over the whole required plan (non-stale golden cases plus the triggering case, times every required criterion), and passes only when the triggering case improves, nothing required regresses or is undecided, the check and every invariant pass, every expected answer that differs from the base's answer key is a revision signed for this comparison (same ruling, same two checks) and materialised in the key used. The base is the reference check's own tree, which the candidate check must share; the evaluation's declared base, golden ref and regrade link are never the authority. Gradings against any other answer key are a regrade, whatever the evaluation says, and their original answers come from the same operations' gradings against the base, and a tripped tripwire has the expert lead's clearance (the expedited route refuses a trip outright). Missing, expired, duplicated or inconsistent evidence, and any started or unknown effect behind the evaluation or either arm (including a reused baseline's), is undecided. |
+| Tripwire | The largest change in any outcome's share between the arms, with every case matched in both arms weighing the same however many repeats it ran: the denominator is the number of matched cases. Past `tripwire_max_shift_pct` of the profile's `tripwire_outcome` field, it trips; with nothing to compare, it trips too. A review trigger, not an acceptance gate. |
+
+### Durable execution (`src/eitl/durable/`, optional)
+
+Temporal runs the long work; the register still owns every decision. `ApprovalRun`
+does check, baseline (reused if compatible), candidate dry run, grading,
+classification, extension of undecided cases to k = 5 then 10, reviewer labels and the
+evaluation record. `NoiseFloor` runs the reference twice. Install with
+`uv sync --group temporal` (`temporalio==1.34.0`, hash-locked); the core never imports it.
+
+**What "exactly once" means here.** It is a property of a sender and a receiver
+together, never of Temporal alone. Temporal records each workflow decision once, but
+activities are at least once: a retry can start while an earlier attempt is still
+running, and a crash after the effect looks like a timeout.
+
+- Every external effect goes through `perform_effect` with the key
+  `"eitl-" + sha256(canonical_json({ns, workflow_id, activity_id}))[:40]`. The
+  workflow id is the digest of the canonical request and the activity id names the
+  occurrence (`check/candidate`, `submit/baseline/0`; attempts are
+  `attempt/<case>/<repeat>` under their submission). Run ids and attempt numbers are
+  not in it, so the key survives retries, restarts, overlapping attempts and resets.
+- Before any cached return or dispatch, the ledger compares the stored intent (kind,
+  target, request digest) in one transaction. A changed request under a known key is
+  refused, and the original stands.
+- **A receiver that keeps a durable receipt per key** (the plugin's `submit_run` and
+  `check`) gets **exactly once**: a retry returns the original result.
+- **Any other receiver** gets **at most once plus `unknown`**: once `started` is
+  recorded, the key is never dispatched again, and a lost answer becomes `unknown`,
+  loud, blocking everything that depends on it. Refusing a second dispatch does not
+  stop a sender that is already past its claim. Only proof that its authority ended
+  does, so an unknown resolves as `not_performed` only with that proof (a credential
+  expired, a deadline passed and the run is gone) plus a negative read-back, both from
+  the effect's own recorded receiver, and the ledger keeps that proof bound to the
+  target, key and request digest. It resolves as `performed` with a late result, or a
+  positive read-back that passes the same result check `perform` applies. A person
+  saying "nothing happened" is not a resolution.
+- **The ledger is in the register,** insert-only like every other table, with the
+  event order (`started` then `succeeded`, `failed` or `unknown`, then `resolved`)
+  enforced by a trigger and covered by the open-time schema check. Register commands
+  from workflows carry receipts: the change and its result commit in one transaction.
+- **Unknowns are written by someone alive:** the workflow's own failure path, and a
+  reconcile sweep at worker start, every 60 s, and before every start. It marks unknown
+  any started effect whose deadline passed, whose workflow is closed or missing, or
+  whose activity is no longer pending; it brings planned attempts up to date from the
+  plugin's durable receipts whether or not anything is driving them, and marks one
+  still claimed when its workflow has closed unknown. A submission whose answer was
+  lost is recovered by asking the plugin again under the same key and request (the
+  ledger keeps the allowlisted request DTO): its receipt returns the original
+  operation, whose attempts then settle; a grant's issuance past its
+  deadline is unknown. Nothing is ever inferred not performed from absence. The sweep
+  is supervised: a transient failure is retried next interval, and three in a row stop
+  the worker so its supervisor restarts it.
+- **One request holds a scope at a time.** Before its workflow starts, the request is
+  checked field by field (ids, digests, enums) and against its ruling, then reserved in
+  the register (a trigger keeps one live reservation per scope for any connection), with
+  what it takes to start it. The same request attaches; a different one is refused until
+  the first was seen closed and every one of its effects has settled; a request that ran
+  is never started again. A workflow that can't be found is never treated as closed: the
+  next sweep or duplicate starts it, or attaches to it, under the same id. Every
+  dispatch checks the reservation and the predecessors again, in the claim's own
+  transaction.
+- **Every planned attempt is an effect in the register:** the submission registers one
+  intent per attempt after claiming its own key and before asking the plugin to queue
+  anything, then each is reconciled from the plugin's attempt receipts. A definite
+  refusal settles them as never dispatched; an ambiguous failure leaves them blocking. The plugin claims each attempt durably and atomically before it runs
+  and keeps its receipt in the same transaction as its result. After a restart, a
+  claim without a receipt is `unknown`, never rerun, and never counts for approval. A
+  full-case grant goes through the same ledger outside Temporal, at most once, and its
+  token never reaches the register.
+- **History stays boring:** activity inputs and outputs are typed DTOs (each field
+  a digest, id, name, enum, count or declared pattern); every activity's whole body is
+  inside one sanitising boundary that lets out only fixed codes, with no cause, context
+  or details; cancellation stays cancellation; stack traces are dropped by the data
+  converter; the worker identifies as `eitl`, not as a host. Requests are checked
+  field by field, and against their ruling, before anything starts.
+- **The plugin exports only what it can vouch for:** a graded value only if the
+  target's own rules allow it, and model metadata (provider, model, transport, route)
+  only if it is exactly the route the plugin was configured with; anything else is
+  exported as `invalid_output`, with the raw value kept in the plugin's captured files.
+
+### Step 4: golden governance and shipping (`golden.py`, `release.py`, `git.py`, `deploy.py`)
+
+The register decides; source control and the deploy coordinator follow. Nothing
+here trusts a list or a claim a caller supplies: what goes into a release, what a
+commit is (its tree ref and membership), what a full run compared, and what an expedite
+deploys are all derived from records or through the configured source-control
+boundary.
+
+| Piece | What it is |
+|---|---|
+| Golden membership (`golden.py`) | `config/eitl/golden.toml` in the target's repo: version, current policy stamp, and per case its strata, policy stamp, stale flag and origin. References only. The plugin reads it at a ref and has no operation that writes it; it changes only by a commit the release builder makes. |
+| Founding adoption | Three distinct people (by canonical person, so a second login is the same person), one of them the expert lead, sign one membership, once per profile. With fewer, or no lead, it never activates. A trigger refuses one person signing twice. |
+| Membership changes | Add, retire or re-stamp one case: proposed by one expert, validated by a different one (code and a trigger). The register computes the resulting membership itself. An approved change is a commit in the next release; dropping it withdraws it. |
+| Joins | An approved ruling's triggering case joins the membership in that ruling's own commit. The register refuses a commit that changes the membership in any other way, and the join governs only while the ruling stands approved. |
+| Governance at the gate | Every evaluation pins the membership it was planned from. The gate passes only if it is the founding membership or reached from it by governed changes and joins, and it derives the plan and staleness from it. A membership edited by hand in the repository never activates. |
+| Staleness | A case flagged stale, or whose policy stamp isn't the membership's current policy, is excluded and listed and never counts toward coverage. A monthly Temporal Schedule (`schedule_staleness`, weekdays among the 1st to 3rd, so its first firing is the first business day) delivers the stale cases of main's membership to the lead's queue (`staleness_queue`); it is delivered once per profile per month (a receipt), so later firings that month, even after main's membership changed, get the first delivery. Re-stamping or retiring is a two-person change. |
+| Invariant proposals (EITL-17) | Every approved ruling (validated, or approved by the lead from a dispute) files a pending invariant proposal in the same transaction; the expert lead accepts its bright lines (a numeric limit, a never, an always) or declines it, once. Whether a statement draws a bright line is the lead's judgment, not a pattern's. |
+| Conformance at registration | `add_profile` refuses a profile without its plugin's passing conformance report, at this platform's protocol version, for that profile and version. |
+| Release candidate | At the cutoff, `eitl/<profile>/<iso-week>`: one deterministic commit per validated ruling or approved membership change, in approval order, on the register's main. The register is configured with a source-control boundary (`GitShipping`) that builds each commit it asks for; a builder can only name a commit, and the commit's tree ref and membership are derived through the plugin, never claimed. A ruling is included only if its evidence base is exactly the tree below it (main plus everything stacked before it), so a ruling evaluated elsewhere is skipped, listed and rolled with its dry runs marked for rebase. Disputed rulings are skipped and listed. Commit messages carry the ruling id and statement; the PR lists each ruling's statement, scope, approvals and dry-run numbers. `release_base` runs the same walk and discards it, giving the base a new dry run must start from. |
+| Drop and merge (EITL-29) | A drop takes the commit and everything stacked above it out of the candidate: rulings return to draft (their base changed), changes return to the queue; the head is the commit below. Merge needs the latest full run to be of exactly the current head and to pass (checked from its own records), the expert lead's final review binding the head, every included subject, the run and the value report, main unmoved since the build, and every ruling's evidence still passing. |
+| Release full run and value report | The head against the release reference, both graded against the head's answer key over its governed membership. The run names only the head it ran: its reference is the candidate's main and its membership the head's, derived from the candidate, so a run of the head against itself, or over an older membership, never passes. The report gives per-criterion and per-group results with denominators (groups under 15 cases are diagnostic only), matched resource use (unavailable shown as `unavailable`, never 0; nothing reports cost or retries yet), which claims the evidence supports, and each ruling's own effect against its own base, never summed. |
+| Source control (`git.py`, `release.py`) | A bare repository **the platform creates and is the only writer of**; its local configuration and reflog are trusted only on that basis. Git runs with plumbing, no global or system configuration, `core.hooksPath` pinned off on the command line (so no hook runs whatever a local or included config names), a fixed identity and date. Moving a ref is a compare-and-swap with no receipt, so it is at most once plus `unknown`. Every move, from a workflow or a person, is reserved by `Register.ref_move` in one `git/<profile>/<ref>` scope, carrying the register's decision as it is in that same transaction; drop, merge, expedite completion and revert are refused while a move of their ref is in flight. The effect's key is the reflog reason, and a lost answer is read back by it. **The writer fence is the repository's move lock**: every move takes an `flock` on a file in the repository before its effect is claimed and holds it until git exits, and git inherits it, so a git that outlives a dead worker still holds it. Because nothing dispatches a key once it is unknown, a resolver that acquires the lock proves no sender of that key is mid-move, and only then does a negative read-back settle it `not_performed`. A paused sender holds the lock, so it keeps blocking; when it resumes, its move lands and resolves `performed`. **This assumes one host**: every sender and resolver runs where the repository's disk is local. The reconcile sweep never treats these moves (or any `outside-temporal/...` reservation) as Temporal work: they are reconciled through their effects, and released once settled or, if nothing was ever claimed, after a move's deadline. Only `main` and `eitl/<profile>/<week>` branches and PRs move. |
+| Deploys (`deploy.py`) | A local drain-and-switch coordinator owns which build serves a profile: one command at a time per profile, held through the caller's failure; a receipt per command; a command whose from-build isn't the build it serves is refused; each calling thread has its own SQLite connection, as separate processes would; runs only on known workers of the profile; each report is counted, timestamped and published in one transaction with admission; a switch only after, in the same transaction, every known worker has reported since the drain began and recently with nothing in flight and no admitted run is still open; a stale or missing report keeps it waiting; a drain timeout blocks and cancels nothing; every run is stamped with the build and ruleset it started on. The platform's `CoordinatorDeploy` is exactly once (the coordinator keeps receipts); an unknown deploy blocks the next in `deploy/<profile>`. A blocked drain an operator released reads back as `released`, so it settles without claiming a switch; a command the coordinator never saw stays unknown. |
+| Expedited path (EITL-30) | Author and validator mark it (the gate runs then, as the lifecycle says); right before the deploy the expedited gate runs again: check and invariants, no golden regression, nothing required undecided, the tripwire not tripped even if the lead cleared it, and the ruling's base is main as it is (it ships alone). Failing returns it to validated. Passing fixes one plan, the command's receipt: this subject, on this main, as exactly this build and ruleset, replacing exactly the build the coordinator served when it was planned (a retry gets that plan, never one refreshed to a later serving build). The deploy is authorized again in the transaction that claims its command (still expedited, main unchanged and not moving, the gate passing), and the coordinator refuses it if it no longer serves that from-build. From plan to completion main is fenced: no other expedite, merge or revert. Only a switched deploy of the plan completes it; the completion is receipted, so a retried one returns its result. |
+| Rollback | The same drained deploy of the prior build, then a commit on main that undoes the ruling's commit path by path; the ruling is reverted and its golden rewrites drop out of the active set. |
+
+On Temporal, `ReleaseCandidate` (`eitl/release/<profile>/<iso-week>`) builds, moves
+the branch, opens the PR and does the full run; with a head it only reruns the full run
+(after a drop); its branch and PR moves go through the same reserved path as people's.
+`Deploy` and `Expedite` run in the `deploy/<profile>` scope. A Schedule (`schedule_cutoff`)
+fires `Cutoff`, which starts that week's `ReleaseCandidate` under its own id; a second
+firing attaches. Another (`schedule_staleness`) fires `StalenessQueue` monthly. People's
+merge, drop and review stay register commands.
+
 ## Exit criteria and where they're tested
 
 | Requirement | Adversarial test |
@@ -101,9 +230,30 @@ Fixture data is fake throughout. Names are `Test Customer NNN` and emails are on
 | EITL-11 never deleted | `tests/test_retention.py`: `DELETE`/`UPDATE` in every state are refused; reverted and superseded rulings stay readable. `tests/test_storage_integrity.py`: `REPLACE` and upserts on every row of every table are refused, from a fresh raw connection, and history stays byte-for-byte. |
 | EITL-12 no self-validation | `tests/test_two_person.py`: the author, the author's second login, one person with two roles, and the lead as author. |
 | EITL-13 two rounds, then dispute | `tests/test_rounds.py`: the second disagreement (rejection, revision or mixed) makes the dispute at once; a third round is refused and the ruling stays in the lead's queue. |
-| EITL-14 disputes never in a candidate | `tests/test_release_candidate.py`: a build with an open dispute skips and lists it; raw SQL is refused too. |
+| EITL-14 disputes never in a candidate | `tests/test_release_candidate.py`: a build with an open dispute skips and lists it; raw SQL is refused too. `examples/refunds/tests/test_release.py`: the same with source control. |
 | EITL-15 immutable subject, atomic check | `tests/test_approval_subjects.py`: an edit between view and sign, a replay, a cross-connection edit, and a thread race. `tests/test_storage_integrity.py`: appended unsigned versions, borrowed subjects, content that doesn't match its subject, and hand-written signatures and transitions. `examples/refunds/tests/test_execution_binding.py`: code changed after a check, and a changed runtime or model route. |
 | Step 2: conformance kit, including canary redaction | `examples/refunds/tests/test_conformance.py`: the plugin passes; the kit catches a leak on every channel, an unplanted field, and a declared sink. |
+
+| EITL-16 failing invariants block validation | `examples/refunds/tests/test_evidence.py`: a patch that credits closed accounts fails its check, can't run, and its ruling can't reach proposed even beside otherwise complete evidence. |
+| EITL-18 the tripwire needs the lead | `test_evidence.py`: author and validator sign; validation stays blocked until the expert lead clears it on that subject; the expedited route refuses the trip anyway. |
+| EITL-19 undecided blocks every gate | `test_evidence.py`: one repeat per arm; propose, validate, expedite, release and merge all refuse, through the register. A run that returned fewer cases than the plan is undecided for the missing ones. |
+| EITL-20 unchanged needs positive evidence | `tests/test_classification.py` (zero repeats, failed or lost attempts, a property test over every input) and `test_evidence.py` (every candidate attempt fails: nothing is unchanged). |
+| EITL-21 instability never removes a regression | `test_classification.py` and `test_evidence.py`: a criterion flagged unstable still fails on its regression. |
+| EITL-22 only intended regressions, one by one, two people | `test_evidence.py`: a real label, a forged manifest claiming intended, a batch, the author twice, the validator first, a withheld label and an unadjudicated cannot_judge are refused, in code and by triggers against raw SQL. `test_provenance.py`: a label from another ruling's evaluation, a partial criterion set, a stale old revision; an unsigned rewrite, or one signed for another comparison, never erases a real regression. |
+| EITL-23 golden rewrites are revisions, revertible | `test_evidence.py`: the layered order end to end; an unsigned revision fails the gate; reverting returns the original tree and the old expected value. |
+| EITL-26 baselines are comparison-specific | `test_evidence.py`: different criteria give different ids; a compatible baseline is reused, not rerun. |
+| EITL-27 cached runs full | `test_evidence.py`: every attempt ran in its own sandbox and the reuse decision is recorded. |
+| EITL-28 idempotent submissions | `tests/test_ledger.py` (keys, receipts, changed requests, concurrent claims) and, on Temporal, `examples/refunds/tests/test_durable.py`: a lost submission response plus retry, overlapping attempts of one activity (with and without receipts), duplicate workflow starts, and a changed request under one key. `test_worker_kill.py` (deep): SIGKILL mid-activity and after the receiver committed; exactly one execution per key, or a recorded unknown that blocks. |
+| Provenance and storage | `test_provenance.py`: a reused baseline with an unknown attempt; one execution referenced three times or regraded; intents registered before the plugin can queue; a target value outside its enum. `tests/test_storage_integrity.py`: an explicit-rowid REPLACE on every append-only table from a fresh connection. `tests/test_ledger.py`: dispatch without a reservation or past an unsettled predecessor; resolution through another receiver; a read-back that isn't a valid result. `test_sweep.py`: attempts settled from receipts with nothing driving them; orphaned grants; a sweep that survives one failure and stops the worker after three; requests checked before they start. `test_durable.py`: a queued successor refused while its predecessor is open, and after it closes unknown. |
+| Durable claims, R1 to R4 | `examples/refunds/tests/test_attempt_effects.py` (intents before dispatch, a crash after dispatch, two workers, check receipts, a lost grant); `test_durable.py` (a terminated workflow becomes unknown within the sweep bound with no restart; a paused sender can't be resolved away and its original key reconciles); `test_history_canary.py` (no canary, path or host name in any history, on success, refusal, chained exception, timeout, cancellation, and failures before, during and after the call); `test_replay.py` (a committed history corpus replays). |
+
+| EITL-17 bright lines file invariant proposals | `tests/test_invariant_proposals.py`: every approved ruling (validated, or a lead's approval of a dispute) files a pending proposal for the lead, including "over five hundred EUR" and "must not"; only the lead decides it, with a reason, once. |
+| EITL-24 founding adoption | `examples/refunds/tests/test_golden.py`: two people with the lead, two without, three without the lead, one person twice under a second login, and a raw-SQL second signature: none activates and the gate stays undecided; the lead's signature activates it; it is adopted once. A membership edited by hand never activates. |
+| EITL-25 membership changes | `test_golden.py`: one signature ships nothing and governs nothing; the proposer validating (twice, or under a second login, or by raw SQL) is refused. `test_release.py`: an approved change ships as its own commit and lands on main; a builder that changes a membership other than as signed is refused. `test_plugin.py`: the plugin has no operation that writes membership. |
+| EITL-29 merge needs a full run of the head | `test_release.py`: drop a commit and merge without a rerun: refused, and the earlier review doesn't carry over; rerun, review, merge. A drop takes everything above it out; a ruling whose base isn't the release base is skipped and rolled; a forged run (the head arm being the reference again, the head compared with itself, or arms over an older membership) never merges; a builder can't claim what its commit is; the value report's denominators and unavailable measures. |
+| EITL-30 the expedited path | `test_expedite.py`: it ships alone through a drained deploy; a failing invariant, an undecided required result, or a tripwire the lead cleared: back to validated with nothing deployed or merged; a ruling not based on main is refused; only a switched deploy of the receipted plan completes it, and a retried completion returns its receipt; rollback redeploys the prior build, reverts the commit and drops its rewrites. |
+| Deploys and source control | `tests/test_deploy.py`: verified zero, stale and missing reports, a timed-out drain that cancels nothing, exclusion through the caller's failure, receipts, unknown workers refused, a report atomic with admission, an open run blocking the switch whatever the reports say, a released drain settling, and an unknown deploy blocking the next until its receipt is read back. `tests/test_projections.py`: a lost answer read back by its key and never moved again; absence never proves a move didn't happen; a move carries the current decision and fences it; a ref moved elsewhere is a definite refusal; only the platform's refs move; no hook runs whatever the repository's config includes. |
+| On Temporal | `test_shipping_durable.py`: the cutoff Schedule fires on the full dev server and builds, pushes, opens the PR and runs the week's candidate (a second firing builds nothing); the Expedite workflow; a Deploy terminated mid-drain becomes unknown and blocks the next deploy and expedite until reconciled; a delayed branch move never restores a dropped commit; a lost expedite completion is retried from its receipt; the monthly staleness Schedule delivers the lead's queue. Their histories hold no paths, host names, stack frames, case values or statements, read with every payload, metadata value and string decoded (`test_history_scan.py` has positive controls for each). |
 
 Also covered: the invariants as tests (`examples/refunds/tests/`) and the execution
 stub's guarantees (`tests/test_execution.py`). The deep tier runs a 50-case baseline
@@ -111,17 +261,35 @@ and a dry run of the ruling the answer key calls for.
 
 ## How to run
 
-Needs [uv](https://docs.astral.sh/uv/) and Python 3.12 or later.
+Needs [uv](https://docs.astral.sh/uv/), Python 3.12 or later, and git (run with no global or
+system configuration, so a signing or hook setup on the machine doesn't touch the test
+repositories).
 
 ```sh
 uv sync --locked          # dev tools only (pytest, hypothesis); hashes from uv.lock
-uv run pytest             # 173 tests, about 10 seconds on an idle machine
-uv run pytest -m deep     # deep tier: 50-case baseline and dry run (100 sandboxed attempts)
+uv run pytest             # fast tier: 314 tests, about 20 seconds
+# Temporal tiers: the pinned servers first (fetched once, sha256-checked, into .cache/)
+uv run python -I scripts/temporal_servers.py
+uv run --group temporal pytest -m temporal   # 36 workflow tests, about 70 seconds
+uv run --group temporal pytest -m deep       # 60 end-to-end tests and worker kills; about 2 minutes
 uv run python examples/refunds/scripts/conformance.py   # prints a conformance report
 uv run python -I examples/refunds/scripts/make_cases.py # regenerates the fake data identically
 ```
 
-There are no runtime dependencies; the library is standard library only. Dev
+**A step is accepted only when all three tiers pass.** The fast tier keeps the pure,
+register, ledger, coordinator, projection, invariant-proposal and scan tests. The
+end-to-end tests on the refunds target, which run real sandboxed attempts and real git,
+live in the deep tier (module-level `pytestmark = pytest.mark.deep`):
+`examples/refunds/tests/test_evidence.py` and `test_provenance.py` (EITL-16, 18 to 23,
+26, 27), and `test_golden.py`, `test_release.py` and `test_expedite.py` (EITL-24, 25,
+29, 30, the value report, rollback). So do the worker kills and the 50-case run.
+
+There are no runtime dependencies; the library is standard library only. Temporal is
+an optional dependency group, used only by `eitl.durable`; a test proves the core
+imports with it unavailable. Tests never download a server: they pass the cached,
+re-verified binaries to `start_local(dev_server_existing_path=...)` and
+`start_time_skipping(test_server_existing_path=...)` (Temporal CLI 1.9.1 and the
+test server 1.40.0, the versions `temporalio` 1.34.0 uses). Dev
 dependencies resolve with `exclude-newer` set, so the lock ignores releases younger
 than the cut-off date.
 
@@ -158,23 +326,75 @@ noted below.
   new subject. Every other change does.
 - **Target-owned files** use TOML (read by the standard library), not YAML. Only
   `lifecycle.yaml` is YAML, read by its own strict loader.
-- **Golden membership** ships as `version = 0`, `status = "unadopted"`. Founding
-  adoption needs three signatures, including the lead's, and comes in step 4.
+- **Golden membership** ships as `version = 0` with its current policy stamp; adoption
+  lives in the register, not in the file.
 - **Engineering actions** (build, roll, merge, drop, revert, deploy) aren't expert
   signatures in the spec. The database enforces their lifecycle edges and subject
   binding; who may perform them is checked by the library through the identity adapter.
 
-## What's next (the spec's steps 3–5)
+- **Step 3 interpretations (ratify or change):**
+  - *k = 1 per arm.* A baseline with three identical repeats of every planned pair
+    supports (never proves) determinism, so the candidate starts at one repeat; any pair
+    the candidate contradicts (two different results) falls back to the k = 5 / 10 rule.
+  - *A regression is one case's expected answer.* One revision is one case's complete
+    replacement answer, and its manifest must list every criterion that regressed on
+    that case (the register recomputes the set and refuses anything less), so "one
+    regression per signature" is one case.
+  - *Every gate evaluates the full evidence,* including the author's propose, because
+    EITL-19 says undecided blocks approval as well as validation and merge. The
+    tripwire's clearance isn't needed to propose; it is needed to validate, release and
+    merge, and a trip always refuses the expedited route.
+  - *The tripwire metric* is the largest shift in any outcome's share between the arms,
+    each matched case weighted equally (the denominator is the number of cases with
+    outcomes in both arms), against `tripwire_max_shift_pct` in the profile (the spec
+    leaves it to the profile).
+  - *An unstable criterion blocks but never establishes:* its regressions fail and its
+    improvements and unchanged results are undecided, until the profile tightens it.
+  - *Adjudication* of a cannot_judge label is by any expert in the profile, once,
+    bound to that reviewer record and that case; the author and a validator still sign.
+  - *Golden membership* is read as it stands at the evaluated ref, and since step 4 it
+    must be governed.
 
-3. **Evidence.** Baselines, dry runs with repeats, the k = 5 / k = 10 classification
-   rule, a noise-floor measurement against the fake model (made nondeterministic on
-   purpose), and the reviewer (the spec's LLM judge). It plugs in as an
-   `EvidenceGate` that resolves the ids a subject manifest pins. Exit: EITL-19 to 23 and 26 to 28.
-4. **Golden governance and release candidates.** Founding adoption, membership
-   patches, the git branch builder `eitl/<profile>/<iso-week>` on top of
-   `build_release_candidate`, the value report, the expedited path, and a local
-   drain-and-switch deploy. Exit: EITL-24, 25, 29 and 30. This is also when the
-   platform refuses a profile without a passing conformance report.
+- **Step 4 interpretations (ratify or change):**
+  - *The release base is exact.* A ruling ships in a candidate only if its evidence
+    base is exactly the tree below it. Two rulings evaluated on the same main can't
+    both ship in one week: the one validated second is skipped, rolled and re-run on
+    the new base. Order is approval order (when a ruling entered validated, or a
+    change was validated).
+  - *A drop sends what was above it back to draft.* Their base changed, so they need
+    new evidence and fresh approval; membership changes above it return to the queue.
+  - *The register decides; source control follows.* The platform moves main itself as
+    the merge button behind the register's checks. Deployed, branch protection with a
+    required status the platform posts would play that part, and the platform identity
+    would push only `eitl/*` and open PRs (design section 7).
+  - *The final release review is the expert lead's,* and merge also needs the full run
+    to pass (no required regression or undecided result, nothing unsettled behind it):
+    EITL-19's "every gate" applied to the release.
+  - *A triggering case joins in the ruling's commit,* derived from the signed ruling
+    (its strata from the plugin's public view), rather than as a patch in its patch set.
+  - *Staleness is derived:* the membership file carries its current `policy`, and a case
+    stamped otherwise is stale. The monthly queue is delivered by a Schedule.
+  - *The expedited gate runs twice:* at the marks (the lifecycle's guard) and right
+    before the deploy; "ships alone" means its evidence base must be main as it is.
+  - *Every approved ruling files an invariant proposal;* the lead declines those without
+    a bright line. A pattern can't decide what a bright line is.
+  - *A deploy whose caller died keeps the profile* until the same command is run to
+    completion or an operator releases a blocked drain. The ruleset stamped on runs is
+    the build's tree ref.
+  - *A ref move is retried under a new key* only once every earlier attempt is settled
+    as definitely not performed (a failed compare-and-swap); an unknown one is only ever
+    read back.
+  - *The source-control repository is the platform's alone.* Its local configuration
+    and reflog are trusted because nobody else writes to it. A hosted PR adapter will
+    need receiver-authenticated read-back.
+
+## What's next (the spec's step 5)
+
+**Not done in step 4: engineering patches** (model swaps, dependency bumps) as release
+commits with their own full run and the expert lead's sign-off on every moved outcome. The
+spec puts them in shipping; they are scheduled as their own block. Until then the release
+candidate carries only rulings and membership changes.
+
 5. **Session assistant.** Case-anchored sessions with triage, confirmation and
    conflict review, using only read, search, edit and plugin tools. Exit: EITL-01 to 09.
 

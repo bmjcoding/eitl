@@ -39,6 +39,7 @@ class ConformanceReport:
     kit_version: str
     protocol_version: str
     fixture_version: str
+    profile: dict | None = None  # {name, version}: the profile whose plugin ran the kit
     paths_covered: list[str] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
     cleanup: dict = field(default_factory=dict)
@@ -154,6 +155,7 @@ class _Kit:
         if p.describe() != info:
             self.fail("describe: not static")
         base_ref = info["source_ref"]
+        self.report.profile = {k: info["profile"][k] for k in ("name", "version")}
         self.path("describe")
 
         # Fixtures: a distinct canary in every sensitive field of every case.

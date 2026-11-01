@@ -1,8 +1,9 @@
 """Evidence gates: the register asks, the evidence layer answers.
 
 The register enforces that a gate passed; whether it passed is decided by
-evidence (checks, invariants, dry runs, classifications) that lives outside the
-register. Only an explicit pass proceeds: fail and undecided both block.
+evidence (checks, invariants, dry runs, classifications), read through the
+register inside the command's transaction. eitl.evidence.EvidenceGate is the
+real one. Only an explicit pass proceeds: fail and undecided both block.
 """
 
 from collections.abc import Mapping
@@ -14,8 +15,12 @@ from typing import Protocol
 # validate: as propose, plus nothing required undecided (also used by the lead)
 # expedite: the expedited evidence gate
 # release: evidence for inclusion in a release candidate is present and unexpired
-# merge: the latest full run matches the release head
+# merge: each ruling's evidence still passes when its candidate merges (that the
+#   latest full run is of the head, and passes, the register checks itself)
 GATES = ("propose", "validate", "expedite", "release", "merge")
+# A release's full run against the release reference, asked at merge: the subject
+# is the run record, not a ruling's.
+FULL_RUN = "full_run"
 
 
 class Decision(StrEnum):
@@ -35,11 +40,12 @@ class GateResult:
 
 
 class EvidenceGate(Protocol):
-    def evaluate(self, gate: str, subject: Mapping) -> GateResult: ...
+    def evaluate(self, gate: str, subject: Mapping, source) -> GateResult:
+        """`source` reads evidence inside the register's transaction (eitl.evidence.EvidenceSource)."""
 
 
 class NoEvidence:
     """The default: with no evidence source, every gate is undecided."""
 
-    def evaluate(self, gate: str, subject: Mapping) -> GateResult:
+    def evaluate(self, gate: str, subject: Mapping, source=None) -> GateResult:
         return GateResult(Decision.UNDECIDED, ("no evidence source is configured",))

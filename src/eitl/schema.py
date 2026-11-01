@@ -21,6 +21,8 @@ class Profile:
     version: int
     scope_dimensions: tuple[str, ...]
     patch_allowlist: tuple[str, ...]  # path patterns, one glob per path segment
+    invariants: tuple[str, ...] = ()  # named tests every check must pass
+    evaluation: dict | None = None  # the evaluation policy (eitl.evidence.Policy)
 
     def __post_init__(self):
         if not re.fullmatch(r"[a-z][a-z0-9_-]{0,62}", self.name):
@@ -33,11 +35,16 @@ class Profile:
         return {"name": self.name, "version": self.version}
 
     def document(self) -> dict:
-        return {
+        doc = {
             **self.ref,
             "scope_dimensions": list(self.scope_dimensions),
             "patch_allowlist": list(self.patch_allowlist),
         }
+        if self.invariants:
+            doc["invariants"] = list(self.invariants)
+        if self.evaluation is not None:
+            doc["evaluation"] = self.evaluation
+        return doc
 
     @classmethod
     def from_document(cls, doc: dict) -> "Profile":
@@ -46,6 +53,8 @@ class Profile:
             doc["version"],
             tuple(doc["scope_dimensions"]),
             tuple(doc["patch_allowlist"]),
+            tuple(doc.get("invariants", ())),
+            doc.get("evaluation"),
         )
 
     def allows_path(self, path: str) -> bool:

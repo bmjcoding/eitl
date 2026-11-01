@@ -7,12 +7,14 @@ import sqlite3
 import pytest
 
 from eitl.canonical import canonical_json, digest
-from eitl.register import Refused
+from eitl.evidence import record
+from eitl.register import _KEYS, Refused
 from eitl.schema import subject_manifest
-from helpers import drive, new_register, rid, sign
+from helpers import build, drive, new_register, rid, sign
 
 TABLES = ("meta", "lifecycle_edges", "command_edges", "profiles", "subjects", "rulings",
-          "versions", "transitions", "signatures", "releases")
+          "versions", "transitions", "signatures", "releases", "records", "decisions", "effects",
+          "effect_events", "receipts", "reservations")
 
 
 @pytest.fixture
@@ -21,7 +23,15 @@ def stored(tmp_path):
     path = tmp_path / "register.sqlite3"
     reg = new_register(path)
     ruling_id = drive(reg, "validated")
-    reg.build_release_candidate("refunds", "2026-W44", actor="bot")  # a releases row
+    build(reg)  # releases rows
+    # Evidence, a person's decision about it, and an effect with its events.
+    reg.record_evidence([record("noise_floor", {"criteria": {}})], request_id="evidence-1")
+    reg.clear_tripwire(ruling_id, subject_id=reg.get(ruling_id).subject_id, actor="lee",
+                       reason="reviewed the movement", request_id="clear-1")
+    reg.ledger.claim("eitl-k", scope="s", workflow_id="wf", occurrence="o", kind="k", target="t",
+                     request_digest="d", receipts=True, deadline=None)
+    reg.ledger.finish("eitl-k", "succeeded", result_ref="r")
+    reg.ledger.reserve("approval/refunds/r1", "wf")
     raw = sqlite3.connect(path, isolation_level=None)  # no pragmas, no library code
     yield reg, raw, ruling_id
     raw.close()
@@ -172,7 +182,7 @@ def test_every_gate_evaluates_exactly_the_subject_that_was_shown_and_signed(tmp_
         def __init__(self):
             self.seen = []
 
-        def evaluate(self, gate, subject):
+        def evaluate(self, gate, subject, source=None):
             self.seen.append((gate, digest(subject), subject))
             return GateResult(Decision.PASS)
 
@@ -186,3 +196,28 @@ def test_every_gate_evaluates_exactly_the_subject_that_was_shown_and_signed(tmp_
     assert [g for g, _, _ in gate.seen] == ["propose", "validate"]
     assert all(sid == shown.id and subject == shown.manifest for _, sid, subject in gate.seen)
     assert {s.subject_id for s in reg.get(ruling_id).signatures} == {shown.id}
+
+
+def test_no_row_can_be_replaced_through_a_hidden_rowid(stored):
+    """INSERT OR REPLACE naming an existing rowid with a new key would delete the old
+    row with no key colliding, and a fresh connection doesn't fire delete triggers
+    for REPLACE. Every table either has no hidden rowid or uses its key as the rowid."""
+    reg, raw, ruling_id = stored
+    before = dump(raw)
+    assert raw.execute("PRAGMA recursive_triggers").fetchone() == (0,)
+    for table in TABLES:
+        columns = [r[1] for r in raw.execute(f"PRAGMA table_info({table})")]
+        row = list(before[table][0])
+        try:
+            (rowid,) = raw.execute(f"SELECT rowid FROM {table} LIMIT 1").fetchone()
+        except sqlite3.OperationalError:
+            rowid = 1  # WITHOUT ROWID: there is no rowid to aim at
+        keyed = {c for key in _KEYS[table] for c in key}
+        for i, column in enumerate(columns):  # a new value in every text key column, nothing else
+            if column in keyed and isinstance(row[i], str):
+                row[i] = "replacement-" + row[i]
+        refused(raw, f"INSERT OR REPLACE INTO {table} (rowid, {', '.join(columns)}) "
+                     f"VALUES ({', '.join('?' * (len(columns) + 1))})", [rowid, *row])
+    assert dump(raw) == before
+    reg.close()
+    new_register(raw.execute("PRAGMA database_list").fetchone()[2]).close()  # still opens, intact

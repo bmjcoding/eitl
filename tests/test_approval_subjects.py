@@ -10,7 +10,7 @@ from hypothesis import strategies as st
 from eitl.canonical import canonical_json, digest
 from eitl.gates import Decision
 from eitl.register import Refused, StaleSubject
-from helpers import drive, new_register, rid, sign
+from helpers import build, drive, new_register, rid, sign
 
 
 def test_subject_id_is_the_sha256_of_the_canonical_manifest(reg):
@@ -195,5 +195,7 @@ def test_expedite_marks_from_an_earlier_period_do_not_count(reg):
 
 def test_a_failing_expedite_gate_at_deploy_returns_the_ruling_to_validated(reg, gate):
     ruling_id = drive(reg, "expedited")
+    build(reg)  # main is known: the expedited ruling ships alone onto it
     gate.decisions["expedite"] = Decision.FAIL
-    assert reg.complete_expedited(ruling_id, actor="bot").state == "validated"
+    assert reg.check_expedite(ruling_id, actor="bot", serving="c" * 40) == {"passed": False}
+    assert reg.get(ruling_id).state == "validated"
