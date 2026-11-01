@@ -215,15 +215,23 @@ def settle_unsent(ledger: Ledger, parent: str) -> None:
 
 
 def reconcile_attempts(ledger: Ledger, parent: str, operation: dict) -> None:
-    """Bring each child intent up to date with the plugin's attempt receipts."""
+    """Bring each child intent up to date with the plugin's attempt receipts. An
+    unknown attempt may also carry `contained` (its claim was the recorded request,
+    with no egress: decision 41) and `late` (a result read back after it became
+    unknown, which resolves it but never counts)."""
     for attempt in operation["attempts"]:
         occurrence = attempt_occurrence(attempt["case_id"], attempt["repeat"])
         receipt = ATTEMPT_RECEIPTS.get(attempt["status"], "unknown")
         if receipt == "never_dispatched" and operation["status"] not in ("succeeded", "failed",
                                                                           "cancelled"):
             continue  # only a terminal operation proves it will never run
-        if receipt != "pending":
-            ledger.reconcile_child(child_key(parent, occurrence), receipt)
+        if receipt == "pending":
+            continue
+        key = child_key(parent, occurrence)
+        contained = attempt.get("contained") if receipt == "unknown" else None
+        if isinstance(contained, dict) and contained.get("egress") == "none":
+            ledger.reconcile_child(key, "contained", canonical_json(contained).decode())
+        ledger.reconcile_child(key, "late" if receipt == "unknown" and attempt.get("late") else receipt)
 
 
 # -- full-case grants: a person's request, outside Temporal ---------------------------

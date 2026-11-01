@@ -34,6 +34,11 @@ class RunRequest:
     image: str | None = None  # image digest, for substrates that use one
     timeout_s: int = 60
     labels: Mapping[str, str] = field(default_factory=dict)  # caller ids: operation, case, repeat
+    # The run's only ways out of its sandbox: exact HOST:PORT entries, public and
+    # private. Empty means none. Part of the request, so a recorded request says
+    # by itself what the run could reach.
+    allow: tuple[str, ...] = ()
+    allow_private: tuple[str, ...] = ()
 
     def digest(self) -> str:
         return digest({
@@ -42,7 +47,39 @@ class RunRequest:
             "image": self.image,
             "timeout_s": self.timeout_s,
             "labels": dict(self.labels),
+            "allow": list(self.allow),
+            "allow_private": list(self.allow_private),
         })
+
+
+@dataclass(frozen=True)
+class ExecutionConfig:
+    """How a target's code runs, as configured for one deployment. A plugin binds
+    all of it into each check's execution digest and builds every request from it,
+    so a change to any field makes earlier checks stale.
+
+    `interpreter` is the argv prefix that runs the target's Python inside the
+    runtime (the image's, not this host's). `image` pins that runtime by digest
+    for substrates that use one (None: the executor's default, which its
+    describe() names). `allow` and `allow_private` are the exact HOST:PORT
+    entries every attempt may reach; empty for a target that needs no network.
+    """
+    interpreter: tuple[str, ...]
+    image: str | None = None
+    allow: tuple[str, ...] = ()
+    allow_private: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        for name in ("interpreter", "allow", "allow_private"):
+            value = getattr(self, name)
+            if not isinstance(value, tuple) or not all(isinstance(v, str) and v for v in value):
+                raise ValueError(f"{name} is a tuple of non-empty strings")
+        if not self.interpreter:
+            raise ValueError("interpreter names at least the program")
+
+    def as_dict(self) -> dict:
+        return {"interpreter": list(self.interpreter), "image": self.image,
+                "allow": list(self.allow), "allow_private": list(self.allow_private)}
 
 
 @dataclass(frozen=True)
@@ -84,9 +121,21 @@ class Executor(Protocol):
         ...
 
 
+# An executor whose substrate keeps a durable receipt per run key (Blacksand's)
+# also offers status(run_key, *, timeout_s), substrate_request_digest(request),
+# request_egress(request) and run(request, *, deadline_s) (a short deadline for a
+# read-back), and says its runner_allowance_s: a caller holding the request it recorded before
+# dispatch can then read a completed run back with run(recorded), and can tell
+# whether a claim with no result was that request's, made with no way out.
+# LocalExecutor offers none of them: it keeps no receipt (a new process would
+# run the key again) and has no network policy, so its unknowns stay unknown.
+
+
 class LocalExecutor:
     substrate = "local-subprocess"
     version = "0.1"
+    # Beyond the request's timeout, run() only stages inputs and reads outputs back.
+    runner_allowance_s = 60
 
     def __init__(self, root: str | os.PathLike | None = None):
         self._root = Path(root) if root else None
@@ -99,7 +148,8 @@ class LocalExecutor:
             "substrate": self.substrate,
             "adapter_version": self.version,
             "per_run_isolation": False,  # same user account; separate directories only
-            "network_policy": "none",
+            # No policy at all: an attempt has the host account's whole network.
+            "network_policy": "unrestricted",
             # The runtime that executes attempts; a container substrate reports an image digest.
             "runtime": f"{sys.implementation.name} {sys.version}",
         }
@@ -117,6 +167,10 @@ class LocalExecutor:
         """
         if request.run_key in self._used_keys:
             raise ExecutionError("run key already used")
+        if request.allow or request.allow_private:
+            # A subprocess has the host account's whole network: nothing here could
+            # hold it to an allowlist, so a request that names one is refused.
+            raise ExecutionError("the local executor has no network policy to enforce an allowlist")
         request_digest = request.digest()
         workspace = Path(tempfile.mkdtemp(prefix="eitl-run-", dir=self._root))
         try:

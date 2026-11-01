@@ -417,3 +417,52 @@ def test_a_released_request_is_never_started_again_and_release_waits_for_every_e
     with pytest.raises(LedgerRefused, match="already_ran"):
         ledger.reserve("s", "wf-1")
     ledger.reserve("s", "wf-2")
+
+
+def test_a_contained_attempt_stops_blocking_successors_but_never_settles(reg):
+    """Decision 41: an unknown attempt whose claim was its recorded request, with no
+    egress, holds back no successor and no reservation; the evidence it stands behind
+    stays undecided, and a late result still resolves it."""
+    ledger = reg.ledger
+    ledger.reserve("approval/refunds/r1", "wf-1")
+    ledger.claim("eitl-p", scope="approval/refunds/r1", workflow_id="wf-1", occurrence="o", kind="submit",
+                 target="plugin.submit_run", request_digest="d", receipts=True, deadline=None)
+    ledger.finish("eitl-p", "succeeded", result_ref='{"operation_id": "op"}')
+    ledger.intend("eitl-p", {"eitl-c": "attempt/c/0"}, kind="attempt", target="plugin.attempt")
+    evidence = canonical_json({"request_sha256": "a" * 64, "egress": "none"}).decode()
+    ledger.reconcile_child("eitl-c", "contained")  # no evidence: unknown, still blocking
+    assert ledger.effect("eitl-c").state == "unknown"
+    with pytest.raises(LedgerRefused, match="predecessor_unsettled"):
+        ledger.admit("approval/refunds/r1", "wf-2")
+    assert not ledger.release("wf-1")
+    ledger.reconcile_child("eitl-c", "contained", evidence)
+    effect = ledger.effect("eitl-c")
+    assert effect.events[-1] == ("contained", "a matching claim with no egress", evidence)
+    assert not effect.settled and not effect.blocks
+    assert ledger.unsettled_under(["eitl-p"]) == [effect]  # it never counts
+    ledger.admit("approval/refunds/r1", "wf-2")
+    assert ledger.release("wf-1")  # its scope is free for the next request
+    ledger.reconcile_child("eitl-c", "late")  # the sender resumed and finished
+    assert ledger.effect("eitl-c").events[-1][:2] == ("resolved", "performed")
+
+
+def test_only_an_unknown_planned_attempt_can_be_contained(reg):
+    ledger = reg.ledger
+    ledger.claim("eitl-k", scope="s", workflow_id="wf", occurrence="o", kind="attempt", target="t",
+                 request_digest="d", receipts=False, deadline=None)
+    ledger.claim("eitl-p", scope="s", workflow_id="wf", occurrence="p", kind="submit", target="t",
+                 request_digest="d", receipts=True, deadline=None)
+    ledger.intend("eitl-p", {"eitl-c": "attempt/c/0"}, kind="attempt", target="plugin.attempt")
+    ledger.reconcile_child("eitl-c", "started")
+    raw = sqlite3.connect(reg._db.execute("PRAGMA database_list").fetchone()[2], isolation_level=None)
+    insert = ("INSERT INTO effect_events (key, event, code, result_ref, at) "
+              "VALUES (?, 'contained', 'c', ?, 'now')")
+    with pytest.raises(sqlite3.DatabaseError):  # still started, not unknown
+        raw.execute(insert, ("eitl-c", "{}"))
+    ledger.mark_unknown("eitl-k", "gone")
+    ledger.reconcile_child("eitl-c", "unknown")
+    for key, ref in (("eitl-k", "{}"), ("eitl-c", None)):  # no parent; no evidence
+        with pytest.raises(sqlite3.DatabaseError):
+            raw.execute(insert, (key, ref))
+    raw.execute(insert, ("eitl-c", "{}"))
+    raw.close()

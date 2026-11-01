@@ -119,7 +119,7 @@ def test_an_orphaned_grant_becomes_unknown_after_its_deadline_and_stays_so(world
 def test_the_periodic_sweep_survives_a_transient_failure_and_stops_the_worker_if_it_persists():
     calls, fail = [], {2}
 
-    async def flaky(*args):
+    async def flaky(*args, **kwargs):
         calls.append(len(calls) + 1)
         if len(calls) in fail:
             raise ConnectionError("a transient outage")

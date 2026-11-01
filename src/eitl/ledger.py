@@ -5,12 +5,21 @@ an immutable intent (kind, target, request digest, guarantee), and insert-only
 events:
 
     started -> succeeded | failed | unknown;  unknown -> resolved
+    unknown -> contained -> resolved  (planned attempts only, decision 41)
     not_dispatched (an intent the receiver's own receipt proves never ran)
 
 The order is enforced by a trigger in the register file, so it holds for any
 connection. A started effect with no outcome is unsettled; so is an unknown one
 until it resolves, and so is an intent that hasn't started. Unsettled effects
 block the evidence they stand behind and any successor request in their scope.
+
+One exception for successors only: a `contained` attempt is an unknown one whose
+receiver showed that its claim was exactly the request recorded before dispatch
+and that the request granted no egress (no allowlist, no model route), so it
+could not have changed anything outside its sandbox. It stays unsettled (it
+never counts, and the evidence it stands behind stays undecided), but it no
+longer blocks successor requests or holds its request's scope. A late result
+still resolves it.
 
 An `unknown` resolves only two ways: `performed` (a matching late result, or a
 read-back showing the effect) or `refused` (the receiver's final no), or
@@ -77,7 +86,10 @@ SCHEMA = (
         WHEN NOT EXISTS (SELECT 1 FROM effects WHERE key = NEW.key) OR NOT (
              (NEW.event IN ('started', 'not_dispatched') AND {_LAST} IS NULL)
           OR (NEW.event IN ('succeeded', 'failed', 'unknown') AND {_LAST} = 'started')
-          OR (NEW.event = 'resolved' AND {_LAST} = 'unknown'
+          OR (NEW.event = 'contained' AND {_LAST} = 'unknown' AND NEW.result_ref IS NOT NULL
+              AND (SELECT kind FROM effects WHERE key = NEW.key) = 'attempt'
+              AND (SELECT parent FROM effects WHERE key = NEW.key) IS NOT NULL)
+          OR (NEW.event = 'resolved' AND {_LAST} IN ('unknown', 'contained')
               AND NEW.code IN ('performed', 'refused', 'not_performed')
               AND (NEW.code <> 'not_performed' OR NEW.result_ref IS NOT NULL)))
         BEGIN SELECT RAISE(ABORT, 'effect events follow the effect lifecycle'); END""",
@@ -129,6 +141,12 @@ class Effect:
     @property
     def settled(self) -> bool:
         return self.state in SETTLED
+
+    @property
+    def blocks(self) -> bool:
+        """Whether it holds back successor work: anything unsettled, except an
+        unknown attempt shown contained (decision 41)."""
+        return not self.settled and self.state != "contained"
 
 
 class Ledger:
@@ -249,7 +267,7 @@ class Ledger:
             if state == "started":
                 self._event(key, event, code, result_ref)
                 return event
-            if state == "unknown":
+            if state in ("unknown", "contained"):
                 self._event(key, "resolved", "performed" if event == "succeeded" else "refused",
                             result_ref)
                 return "resolved"
@@ -296,23 +314,29 @@ class Ledger:
                     (key, row[0], row[1], occurrence, parent, kind, target, digest(occurrence),
                      self._now()))
 
-    def reconcile_child(self, key: str, receipt: str) -> None:
+    def reconcile_child(self, key: str, receipt: str, evidence: str | None = None) -> None:
         """Bring a child intent up to date with the receiver's attempt receipt:
-        'pending', 'started' (claimed, no result), 'done', 'unknown' or
-        'never_dispatched'. Moves forward only."""
+        'pending', 'started' (claimed, no result), 'done', 'unknown',
+        'contained' (unknown, with `evidence`: its claim was the recorded request,
+        with no egress), 'late' (unknown, then a result) or 'never_dispatched'.
+        Moves forward only."""
         with self._tx():
             state = (self._last(key) or (None,))[0]
             if receipt == "never_dispatched" and state is None:
                 self._event(key, "not_dispatched", receipt)
                 return
-            if receipt in ("started", "done", "unknown") and state is None:
+            if receipt in ("started", "done", "unknown", "contained", "late") and state is None:
                 self._event(key, "started")
                 state = "started"
             if state == "started" and receipt == "done":
                 self._event(key, "succeeded", "attempt receipt")
-            elif state == "started" and receipt == "unknown":
+                return
+            if state == "started" and receipt in ("unknown", "contained", "late"):
                 self._event(key, "unknown", "claimed by the receiver; no result receipt")
-            elif state == "unknown" and receipt == "done":
+                state = "unknown"
+            if state == "unknown" and receipt == "contained" and evidence:
+                self._event(key, "contained", "a matching claim with no egress", evidence)
+            elif state in ("unknown", "contained") and receipt in ("done", "late"):
                 self._event(key, "resolved", "performed")
 
     # -- reads -------------------------------------------------------------------
@@ -347,7 +371,7 @@ class Ledger:
     def admit(self, scope: str, workflow_id: str) -> None:
         """Refused while any other request's effect in the scope is an unstarted
         intent, started, or unknown."""
-        blocking = [e for e in self.unsettled(scope=scope) if e.workflow_id != workflow_id]
+        blocking = [e for e in self.effects(scope=scope) if e.blocks and e.workflow_id != workflow_id]
         if blocking:
             raise LedgerRefused("predecessor_unsettled",
                                 f"{len(blocking)} predecessor effect(s) in {scope} are not settled")
@@ -385,7 +409,7 @@ class Ledger:
             scope = self._reservation(workflow_id, "reserved")
             if not scope or self._reservation(workflow_id, "released"):
                 return False
-            if self.unsettled(workflow_id=workflow_id):
+            if any(e.blocks for e in self.effects(workflow_id=workflow_id)):
                 return False
             self._db.execute("INSERT INTO reservations VALUES (?, 'released', ?, NULL, ?)",
                              (workflow_id, scope, self._now()))

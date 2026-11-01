@@ -14,7 +14,7 @@ from eitl.execution import LocalExecutor
 from eitl.ids import utc_now
 from eitl.ledger import LedgerRefused
 from eitl.plugin import PluginRefused
-from refunds.plugin import ATTEMPT_LEASE, RefundsPlugin
+from refunds.plugin import RefundsPlugin, attempt_lease
 from flow import make_world
 
 CASES = ["case_048", "case_049"]
@@ -101,7 +101,7 @@ def test_a_crash_after_dispatch_is_visible_and_the_attempt_never_runs_again(worl
         world.register.ledger.admit("approval/refunds/r1", "wf-successor")
 
     # After the lease, the claim without a receipt is unknown: still never rerun.
-    world.clock = lambda: utc_now() + ATTEMPT_LEASE + timedelta(seconds=1)
+    world.clock = lambda: utc_now() + attempt_lease(world.executor) + timedelta(seconds=1)
     with closing(world.plugin()) as plugin:
         plugin.run_pending(operation_id=op)
         view = plugin.get_operation(op)
