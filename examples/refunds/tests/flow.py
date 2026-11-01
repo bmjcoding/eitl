@@ -2,6 +2,7 @@
 take (eitl.evaluation and eitl.effects), on a small golden set."""
 
 import shutil
+import sys
 import tempfile
 import uuid
 from contextlib import closing
@@ -32,7 +33,7 @@ from eitl.evidence import (
     classify_plan,
     results_by_pair,
 )
-from eitl.execution import LocalExecutor
+from eitl.execution import ExecutionConfig, LocalExecutor
 from eitl.identity import LocalIdentities
 from eitl.ids import timestamp, utc_now
 from eitl.register import Register
@@ -67,6 +68,7 @@ BROAD_RULES = RULES.replace(LATE, (
 SPILL_RULES = BROAD_RULES.replace('[[rule]]\nid = "fraud-claim"', (
     '[[rule]]\nid = "changed-mind"\nwhen = { category = "changed_mind" }\n'
     'decision = "manual_review"\nreason_code = "NEEDS_REVIEW"\n\n[[rule]]\nid = "fraud-claim"'))
+LOCAL = ExecutionConfig(interpreter=(sys.executable,))  # the local executor uses this host's Python
 STATEMENT = "Late hardware claims that the item was not as described go to manual review."
 
 
@@ -100,7 +102,7 @@ def conformance_report(target: Path = TARGET) -> conformance.ConformanceReport:
     if key not in _REPORTS:
         with tempfile.TemporaryDirectory() as tmp:
             plugin = RefundsPlugin(target, Path(tmp) / "kit.sqlite3", identities=IDENTITIES,
-                                   executor=LocalExecutor())
+                                   executor=LocalExecutor(), execution=LOCAL)
             try:
                 _REPORTS[key] = conformance.run(plugin, RefundsHarness(plugin))
             finally:
@@ -120,13 +122,15 @@ class World:
     register: Register
     seed: int | None = None
     executor: LocalExecutor = field(default_factory=LocalExecutor)
+    execution: ExecutionConfig = LOCAL
     clock: object = utc_now
     plugin_class: type = RefundsPlugin
     founding: str | None = None  # the founding membership's record id
 
     def plugin(self) -> RefundsPlugin:
         return self.plugin_class(self.target, self.root / "plugin.sqlite3", identities=IDENTITIES,
-                                 executor=self.executor, seed=self.seed, clock=self.clock,
+                                 executor=self.executor, execution=self.execution, seed=self.seed,
+                                 clock=self.clock,
                              **({"provider": "fake-noisy", "model": "fake-noisy-1"}
                                 if self.seed is not None else {}))
 

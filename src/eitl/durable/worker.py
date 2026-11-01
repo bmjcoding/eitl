@@ -5,7 +5,10 @@ its deadline has passed, its workflow is closed or missing, or its activity is
 no longer pending. Missing or expired history never proves an effect didn't
 happen. Planned attempts are brought up to date from the plugin's durable
 receipts, whether or not anything is driving them, and an attempt still
-started when its workflow has closed is unknown too. A grant's issuance past
+started when its workflow has closed is unknown too. After all of that is
+committed, the periodic sweep reads back a bounded number of lost attempts'
+executor receipts (a late result resolves an unknown; a contained one stops
+blocking successors, decision 41). A grant's issuance past
 its deadline is unknown. A closed request whose effects have all settled
 releases its scope. The sweep runs at worker start, every SWEEP_EVERY seconds
 under supervision (a worker whose sweep keeps failing stops, so whatever
@@ -75,6 +78,9 @@ from .workflows import (
 log = logging.getLogger("eitl.durable")
 SWEEP_EVERY = 60.0
 SWEEP_FAILURES = 3  # consecutive failed sweeps before the worker stops
+# Per sweep, at most this many lost attempts have their receipts read back, and
+# none is begun after this many seconds (each read has its own short deadline).
+RECOVER_PER_SWEEP, RECOVER_BUDGET_S = 8, 30.0
 VERSION = r"[a-z0-9][a-z0-9._-]{0,63}"
 PERIOD = r"\d{4}-W(0[1-9]|[1-4]\d|5[0-3])"
 SHA = r"[0-9a-f]{40}"
@@ -126,8 +132,16 @@ def _operation_id(effect) -> str | None:
 
 
 async def reconcile(client: Client, register_path, plugin: Callable | None = None, *,
-                    now: datetime | None = None) -> list[str]:
-    """One sweep. Returns the keys it marked unknown."""
+                    now: datetime | None = None, recover: bool = True) -> list[str]:
+    """One sweep. Returns the keys it marked unknown.
+
+    Everything local is done and committed first: unknowns marked, planned
+    attempts reconciled from the plugin's stored receipts, reservations
+    released or restarted. Only then, with `recover` (the periodic sweep), does
+    it read executor receipts back, bounded (RECOVER_PER_SWEEP attempts and
+    RECOVER_BUDGET_S, each read with a short deadline, longest-waiting first),
+    so a slow runner never holds up the sweep's safety bookkeeping. Admission
+    and worker start pass recover=False: no historical receipt scan."""
     moment = timestamp(now or utc_now())
     ledger = await asyncio.to_thread(open_ledger, register_path)
     try:
@@ -160,6 +174,7 @@ async def reconcile(client: Client, register_path, plugin: Callable | None = Non
 
         # Planned attempts: from the plugin's receipts, then unknown if still
         # claimed when their workflow has closed. Unstarted intents keep blocking.
+        recoverable = []
         for parent in sorted({e.parent for e in effects if e.parent and not e.settled}):
             submitted = by_key[parent]
             operation = _operation_id(submitted)
@@ -170,9 +185,10 @@ async def reconcile(client: Client, register_path, plugin: Callable | None = Non
                 operation = await asyncio.to_thread(PluginSubmit(plugin).recover, ledger, submitted)
             if plugin and operation:
                 def from_receipts(operation=operation, parent=parent):
-                    with closing(plugin()) as p:
+                    with closing(plugin()) as p:  # the plugin's own store only
                         reconcile_attempts(ledger, parent, p.get_operation(operation))
                 await asyncio.to_thread(from_receipts)
+                recoverable.append((parent, operation))
             if await is_closed(submitted.workflow_id):
                 for child in await asyncio.to_thread(ledger.effects, workflow_id=submitted.workflow_id):
                     if child.parent == parent and child.state == "started":
@@ -196,6 +212,17 @@ async def reconcile(client: Client, register_path, plugin: Callable | None = Non
                 await asyncio.to_thread(ledger.release, workflow_id)
             elif found == "missing" and (intent := await asyncio.to_thread(ledger.start_intent, workflow_id)):
                 await _start_by_id(client, workflow_id, intent)
+        # Last, and bounded: lost attempt results read back from executor receipts
+        # (a late result resolves an unknown; a contained one stops blocking).
+        if recover and plugin and recoverable:
+            def from_executor():
+                with closing(plugin()) as p:
+                    if read_back := getattr(p, "recover_attempts", None):
+                        read_back(*sorted({op for _, op in recoverable}), limit=RECOVER_PER_SWEEP,
+                                  budget_s=RECOVER_BUDGET_S)
+                        for parent, operation in recoverable:
+                            reconcile_attempts(ledger, parent, p.get_operation(operation))
+            await asyncio.to_thread(from_executor)
         return marked
     finally:
         ledger.close()
@@ -229,8 +256,9 @@ def worker(client: Client, activities: Activities, *, task_queue: str = TASK_QUE
 async def run_worker(client: Client, activities: Activities, register_path, *,
                      plugin: Callable | None = None, task_queue: str = TASK_QUEUE,
                      sweep_every: float = SWEEP_EVERY) -> None:
-    """Sweep, then serve until the sweep fails for good (or the task is cancelled)."""
-    await reconcile(client, register_path, plugin)
+    """Sweep, then serve until the sweep fails for good (or the task is cancelled).
+    The first sweep is local only; receipts are read back by the periodic one."""
+    await reconcile(client, register_path, plugin, recover=False)
     async with worker(client, activities, task_queue=task_queue):
         await sweep_forever(client, register_path, plugin, every=sweep_every)
 
@@ -255,7 +283,7 @@ def check_request(request, register_path) -> None:
 async def _start(client: Client, register_path, workflow: str, request, *, task_queue: str,
                  plugin: Callable | None = None) -> WorkflowHandle:
     await asyncio.to_thread(check_request, request, register_path)
-    await reconcile(client, register_path, plugin)
+    await reconcile(client, register_path, plugin, recover=False)  # admission: no receipt scan
     intent = {"workflow": workflow, "task_queue": task_queue, "request": asdict(request)}
     ledger = await asyncio.to_thread(open_ledger, register_path)
     try:

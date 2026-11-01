@@ -19,7 +19,7 @@ What a receipt means here:
 - A record is a terminal outcome only if it is consistent and the run is
   provably quiescent. It must match the immutable claim.json (key, run id,
   request digest, deadline) and the request (argv, input and manifest digests,
-  image, the configured allowlist). It must be internally consistent (the
+  image, the request's allowlist). It must be internally consistent (the
   command adapter, no model route, the resolved image is the pinned one, frozen
   with nothing left running, complete evidence if it says complete). And its
   cleanup must be `verified-absent`, with nothing remaining and nothing foreign.
@@ -40,9 +40,10 @@ during the pause is empty and proves nothing. Neither does the runner's clock,
 which isn't the cluster's. "Not performed" needs a fence the substrate doesn't
 have yet; until then a claimed attempt stays unknown (design §11 R2).
 
-Egress, per key. Whether a key's run had any way out of its sandbox is a fact
-about that key's claim, not about today's configuration (describe() is only
-the latter). status() returns the claim's request digest; substrate_request_digest()
+Egress, per key. The allowlist is part of each RunRequest (allow,
+allow_private), never this executor's configuration, so whether a key's run had
+any way out of its sandbox is a fact about the request its claim binds.
+status() returns the claim's request digest; substrate_request_digest()
 computes, without I/O, the digest the substrate gives this exact request
 (manifest included), and request_egress() says whether that request grants any
 egress ("none": no allowlist, no model route). A caller may treat an unknown
@@ -80,6 +81,16 @@ ERROR_SCHEMA = "blacksand.error/1"
 SANDBOX_RUNTIME = "blacksand-sandbox"
 # The reserved input that binds the whole EITL request into the substrate's claim.
 REQUEST_INPUT = "eitl_request.json"
+# The attempt runtime by default: python:3.14-slim-trixie (Python 3.14.10), the
+# official image's multi-platform index. Checked from the registry on 2026-11-01:
+# the index's own sha256 is this digest; its linux/amd64 and linux/arm64 manifests'
+# layers hold /usr/local/bin/python3 (-> python3.14), /usr/bin/sh (dash), cat
+# (coreutils 9.7) and GNU tar 1.35, all Essential packages of Debian 13. The
+# substrate's steps need sh, cat and GNU tar in the attempt's image.
+RUNTIME_IMAGE = ("docker.io/library/python@sha256:"
+                 "cd89c30eda26ee911a4611b18680086e0ea42e6f5f8cbe653d07fa7958c9cec8")
+# The interpreter inside RUNTIME_IMAGE, by absolute path (no PATH lookup).
+RUNTIME_PYTHON = ("/usr/local/bin/python3",)
 # The substrate's proxy image (its default at Blacksand ff76485), passed explicitly
 # so every part of the substrate's request digest is this executor's own.
 PROXY_IMAGE = ("docker.io/library/node@sha256:"
@@ -93,6 +104,14 @@ ENV_NAMES = ("PATH", "HOME", "KUBECONFIG", "BLACKSAND_KUBECTL", "LIMA_HOME")
 # The runner's own steps around the command (preflight, image pull, export,
 # teardown) take time beyond the attempt's limit.
 RUNNER_MARGIN_S = 1800
+# After the margin the runner gets SIGTERM (its cancel), and this long to tear down.
+TERMINATE_GRACE_S = 300
+# How long `k8s status` may take by default, all included.
+STATUS_TIMEOUT_S = 600
+# A read (status, or the replay of a completed key) is cancelled with a short
+# grace: it has no teardown to finish. After SIGKILL, the wait for its pipes to
+# close is bounded too (a child it left may still hold them).
+READ_GRACE_S, KILL_WAIT_S = 2.0, 2.0
 # The substrate's admission limits (substrates/kubernetes/src/run.ts checkSpec), checked here first so a
 # request it would refuse never reaches it.
 MIN_TIMEOUT_S, MAX_TIMEOUT_S = 10, 24 * 3600
@@ -139,15 +158,17 @@ class ReceiptStatus:
 
 class BlacksandExecutor:
     substrate = "blacksand-k8s"
-    version = "0.2"
+    version = "0.3"
+    # The longest run() takes beyond the request's timeout: the runner's margin,
+    # then its SIGTERM teardown. A caller's claim on an attempt lasts at least this.
+    runner_allowance_s = RUNNER_MARGIN_S + TERMINATE_GRACE_S
 
-    def __init__(self, blacksand: Sequence[str], receipts: str | os.PathLike, image: str, *,
-                 allow: Sequence[str] = (), allow_private: Sequence[str] = (),
+    def __init__(self, blacksand: Sequence[str], receipts: str | os.PathLike, image: str = RUNTIME_IMAGE, *,
                  proxy_image: str = PROXY_IMAGE, env: Mapping[str, str] | None = None):
         """`blacksand`: the CLI as an argv prefix (["./blacksand"]). `receipts`: the
         root `blacksand k8s setup --receipts` provisioned on this runner. `image`:
         the attempt runtime, pinned by digest, unless a request names its own.
-        `allow` and `allow_private`: exact HOST:PORT entries from the profile."""
+        Egress comes with each request (RunRequest.allow, .allow_private)."""
         if not blacksand or not all(isinstance(a, str) and a for a in blacksand):
             raise ValueError("blacksand is an argv prefix of one or more strings")
         _pinned(image)
@@ -156,10 +177,6 @@ class BlacksandExecutor:
         self._blacksand = list(blacksand)
         self._receipts = os.path.realpath(receipts)
         self._image = image
-        self._allow = [_allow_entry(a) for a in allow]
-        self._allow_private = [_allow_entry(a) for a in allow_private]
-        if len(set(self._allow + self._allow_private)) != len(self._allow) + len(self._allow_private):
-            raise ValueError("allowlist entries are given once")
         source = os.environ if env is None else env
         self._env = {name: source[name] for name in ENV_NAMES if name in source} | {"LC_ALL": "C.UTF-8"}
 
@@ -169,11 +186,8 @@ class BlacksandExecutor:
             "adapter_version": self.version,
             # Claimed by the substrate; each run's record must show it (see _isolated).
             "per_run_isolation": True,
-            "network_policy": "proxy allowlist; no model route",
-            "allow": list(self._allow),
-            "allow_private": list(self._allow_private),
-            # Today's configuration only; per key, see request_egress() and status().
-            "egress": "allowlist" if self._allow or self._allow_private else "none",
+            # Each request's own exact allowlist through the proxy (none if empty).
+            "network_policy": "proxy allowlist per request; no model route",
             "runtime": self._image,
             "proxy_image": self._proxy_image,
         }
@@ -197,16 +211,21 @@ class BlacksandExecutor:
             return True
         return True
 
-    def run(self, request: RunRequest) -> tuple[RunRecord, dict[str, bytes]]:
+    def run(self, request: RunRequest, *, budget_s: float | None = None) -> tuple[RunRecord, dict[str, bytes]]:
         """One `k8s run` under the request's key. A completed, quiescent key
-        returns its record and files without launching; otherwise RunUnknown."""
+        returns its record and files without launching; otherwise RunUnknown.
+        `budget_s` makes it a read-back (of a key whose receipt is completed): the
+        whole call, its cancellation included, takes at most that long, with a
+        read's short grace. Past it the outcome is RunUnknown."""
         image, inputs, argv_json = self._admitted(request)
         with tempfile.TemporaryDirectory(prefix="eitl-blacksand-") as stage:
             cli = self.run_args(request, stage)
             cwd = os.path.join(stage, "cwd")  # the runner starts in an empty directory
             os.mkdir(cwd)
-            exit_code, stdout = self._call([*self._blacksand, *cli], cwd,
-                                           request.timeout_s + RUNNER_MARGIN_S)
+            if budget_s is None:  # a dispatch: the runner's margin, then SIGTERM and its teardown
+                exit_code, stdout = self._call([*self._blacksand, *cli], cwd, request.timeout_s + RUNNER_MARGIN_S)
+            else:
+                exit_code, stdout = self._call([*self._blacksand, *cli], cwd, *_read_waits(budget_s))
         answer = _json(stdout)
         error = answer.get("error") if answer.get("schema") == ERROR_SCHEMA else None
         refused = error.get("code") if isinstance(error, dict) else None
@@ -224,6 +243,7 @@ class BlacksandExecutor:
         under neutral names (an input's name is never a host path). Every option
         is one --name=value token, so no key, argv or name is read as an option."""
         image, inputs, argv_json = self._admitted(request)
+        allow, allow_private = _egress(request)
         options = []
         for i, name in enumerate(sorted(inputs)):
             staged = os.path.join(stage, f"input.{i}")
@@ -232,8 +252,8 @@ class BlacksandExecutor:
                 out.write(inputs[name])
             options.append(f"--input={name}={staged}")
         return ["k8s", "run", "--agent=command", f"--argv={argv_json}", *options, f"--image={image}",
-                f"--proxy-image={self._proxy_image}", f"--timeout={request.timeout_s}", *(f"--allow={a}" for a in self._allow),
-                *(f"--allow-private={a}" for a in self._allow_private),
+                f"--proxy-image={self._proxy_image}", f"--timeout={request.timeout_s}", *(f"--allow={a}" for a in allow),
+                *(f"--allow-private={a}" for a in allow_private),
                 f"--key={request.run_key}", f"--receipts={self._receipts}", "--json"]
 
     def substrate_request_digest(self, request: RunRequest) -> str:
@@ -243,8 +263,7 @@ class BlacksandExecutor:
         image, inputs, _ = self._admitted(request)
         spec = {
             "repo": None, "agent": "command", "model": None, "models": [], "routes": [],
-            "allow": [_allow_record(a, False) for a in self._allow]
-                     + [_allow_record(a, True) for a in self._allow_private],
+            "allow": _allow_records(request),
             "image": image, "toolsImage": None, "proxyImage": self._proxy_image,
             "timeoutSeconds": request.timeout_s,
             "maxModelRequests": SUBSTRATE_MODEL_REQUESTS, "slackSeconds": SUBSTRATE_SLACK_S,
@@ -260,16 +279,17 @@ class BlacksandExecutor:
         """What this request grants its sandbox: "none" only for an empty allowlist
         and no model route (this executor never passes one), else "allowlist"."""
         self._admitted(request)
-        return "allowlist" if self._allow or self._allow_private else "none"
+        return "allowlist" if request.allow or request.allow_private else "none"
 
-    def status(self, run_key: str) -> ReceiptStatus:
+    def status(self, run_key: str, *, budget_s: float = STATUS_TIMEOUT_S) -> ReceiptStatus:
         """The key's receipt, from `k8s status`, as facts (see the module notes:
-        nothing here shows that a claimed run's authority has ended)."""
+        nothing here shows that a claimed run's authority has ended). The whole
+        call, its cancellation included, takes at most `budget_s`."""
         _key_digest(run_key)
         cli = [*self._blacksand, "k8s", "status", f"--key={run_key}", f"--receipts={self._receipts}",
                "--json"]
         with tempfile.TemporaryDirectory(prefix="eitl-blacksand-") as cwd:
-            exit_code, stdout = self._call(cli, cwd, 600)
+            exit_code, stdout = self._call(cli, cwd, *_read_waits(budget_s))
         answer = _json(stdout)
         state = answer.get("state")
         if (exit_code != 0 or answer.get("schema") != RECEIPT_SCHEMA or answer.get("key") != run_key
@@ -291,6 +311,7 @@ class BlacksandExecutor:
         refused here (before any claim) if the substrate would refuse them."""
         image = request.image or self._image
         _pinned(image)
+        allow, allow_private = _egress(request)
         if REQUEST_INPUT in request.inputs:
             raise ExecutionError(f"{REQUEST_INPUT} is reserved for the request itself")
         _key_digest(request.run_key)
@@ -304,12 +325,15 @@ class BlacksandExecutor:
             "runtime_image": image,
             "timeout_s": request.timeout_s,
             "labels": dict(request.labels),
-            "egress": {"allow": self._allow, "allow_private": self._allow_private, "route": None},
+            "egress": {"allow": allow, "allow_private": allow_private, "route": None},
         })
         inputs = {**request.inputs, REQUEST_INPUT: manifest}
         return image, inputs, _admit(request.command, inputs, request.timeout_s)
 
-    def _call(self, cli: list[str], cwd: str, timeout_s: int) -> tuple[int | None, bytes]:
+    def _call(self, cli: list[str], cwd: str, timeout_s: float, grace_s: float = TERMINATE_GRACE_S,
+              kill_wait_s: float = KILL_WAIT_S) -> tuple[int | None, bytes]:
+        """At most timeout_s + grace_s + kill_wait_s: every wait is bounded. An
+        answer cut short reads as none (b"")."""
         process = subprocess.Popen(cli, cwd=cwd, env=self._env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
@@ -318,10 +342,14 @@ class BlacksandExecutor:
             # SIGTERM cancels the run: its teardown still runs and its record says cancelled.
             process.terminate()
             try:
-                stdout, _ = process.communicate(timeout=300)
+                stdout, _ = process.communicate(timeout=grace_s)
             except subprocess.TimeoutExpired:
                 process.kill()
-                stdout, _ = process.communicate()
+                try:
+                    process.communicate(timeout=kill_wait_s)
+                except subprocess.TimeoutExpired:
+                    pass  # something it started still holds its output: stop reading
+                return process.returncode, b""  # killed: whatever it printed is not an answer
         return process.returncode, stdout
 
     def _from_receipt(self, request, image, argv_json, inputs, answer):
@@ -350,8 +378,7 @@ class BlacksandExecutor:
     def _request_problem(self, r, request, image, argv_json, inputs) -> str | None:
         """Why the record isn't this request's run under this executor, if it isn't."""
         command, policy = r["command"], r["policy"]
-        wanted_allow = ([_allow_record(a, False) for a in self._allow]
-                        + [_allow_record(a, True) for a in self._allow_private])
+        wanted_allow = _allow_records(request)
         checks = [
             lambda: r["run"]["request_sha256"] == self.substrate_request_digest(request) or "request digest",
             lambda: isinstance(command, dict) or "not a command run",
@@ -632,6 +659,33 @@ def _allow_entry(entry: str) -> str:
             or int(port) > 65535:
         raise ValueError(f"allowlist entry {entry!r} isn't an exact host:port")
     return entry
+
+
+def _read_waits(budget_s: float) -> tuple[float, float, float]:
+    """A read's waits (answer, grace after SIGTERM, after SIGKILL), summing to budget_s."""
+    budget_s = max(float(budget_s), 0.01)
+    grace, kill_wait = min(READ_GRACE_S, budget_s / 4), min(KILL_WAIT_S, budget_s / 4)
+    return budget_s - grace - kill_wait, grace, kill_wait
+
+
+def _egress(request: RunRequest) -> tuple[list[str], list[str]]:
+    """The request's allowlist, each entry an exact HOST:PORT given once."""
+    if not isinstance(request.allow, tuple) or not isinstance(request.allow_private, tuple):
+        raise ExecutionError("an allowlist is a tuple of HOST:PORT entries")
+    try:
+        allow = [_allow_entry(a) for a in request.allow]
+        allow_private = [_allow_entry(a) for a in request.allow_private]
+    except ValueError:
+        raise ExecutionError("an allowlist entry isn't an exact host:port") from None
+    if len(set(allow + allow_private)) != len(allow) + len(allow_private):
+        raise ExecutionError("allowlist entries are given once")
+    return allow, allow_private
+
+
+def _allow_records(request: RunRequest) -> list[dict]:
+    """The allowlist as the substrate's policy lists it."""
+    allow, allow_private = _egress(request)
+    return [_allow_record(a, False) for a in allow] + [_allow_record(a, True) for a in allow_private]
 
 
 def _allow_record(entry: str, private: bool) -> dict:

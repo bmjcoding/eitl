@@ -265,6 +265,11 @@ def run(values, as_json):
                                      "base_path": "", "secret": "anthropic-key"}
     elif tamper == "file" and files:
         (out / "files" / files[0]["path"]).write_bytes(b"not what the record says")
+    if ctl.get("hold_record"):
+        # The runner pauses after its command, before publishing: a test releases
+        # record.held into record.json later, as the resumed sender would.
+        publish(out / "record.held", json.dumps(record, indent=2).encode())
+        os._exit(137)
     publish(out / "record.json", json.dumps(record, indent=2).encode())
     return finish(record, as_json)
 

@@ -73,9 +73,12 @@ transition.
 everything that executes as well as the data: the target's code, the provider module
 it imports, the rules and the prompt. Checks and attempts both run in the sandbox from
 a staged copy of the stored tree, never from files on the host. Check evidence records
-`execution = {tree, runtime, model route}` and its `execution_digest`. A run is refused
-(`stale_check`) if the runtime or model route no longer match, and queued work is
-never executed under a different context. Changing any byte of code, rules or prompt
+`execution = {tree, runtime, config, model route}` and its `execution_digest`, where
+`config` is the deployment's `ExecutionConfig`: the interpreter argv inside the runtime
+(never this host's `sys.executable`), the runtime image, and the exact public and
+private egress allowlists every request carries (empty for refunds). A run is refused
+(`stale_check`) if the runtime, configuration or model route no longer match, and queued
+work is never executed under a different context. Changing any byte of code, rules or prompt
 is a new tree, which needs its own check. A ruling's `evidence.candidate_manifest`
 should carry that `execution_digest`, so approvals bind it through the subject.
 
@@ -221,6 +224,73 @@ the branch, opens the PR and does the full run; with a head it only reruns the f
 fires `Cutoff`, which starts that week's `ReleaseCandidate` under its own id; a second
 firing attaches. Another (`schedule_staleness`) fires `StalenessQueue` monthly. People's
 merge, drop and review stay register commands.
+
+### Attempts on the Blacksand substrate (`src/eitl/blacksand.py`)
+
+`BlacksandExecutor` runs each check and attempt as one `blacksand k8s run --agent
+command` call, keyed by the attempt's run key, and trusts a run's record only when it
+matches the immutable claim, the request and itself, and the run is provably quiescent
+(cleanup verified, nothing left). The plugin records each attempt's full run request
+before dispatching it. A lost answer is read back with exactly that request: `status`
+must say `completed` first, so recovery never calls `run()` for an unclaimed or
+unreadable key and never launches anything. Read back by the dispatcher while its claim's
+lease is unexpired, it is the attempt's receipt. The lease is the request's timeout plus
+the executor's runner allowance; once it passes, the attempt reads as unknown to everyone,
+so a result after that, delivered or read back, is a late result appended to the unknown
+attempt (as is anything `recover_attempts` reads back later). A late result never counts
+and never changes pinned evidence. The reconcile sweep commits its own bookkeeping first,
+then reads back a bounded number of lost attempts' receipts per sweep (short deadlines,
+backing off, most overdue first, all of it within the sweep's time budget); admission and
+worker start read none. The plugin's store is checked against its expected schema on every
+open, and its attempt history can't be replaced row by row.
+
+**After a worker crash or cancellation, an attempt waits out its lease.** A claim lasts
+the request's timeout plus the executor's runner allowance: 60 s + 1800 s + 300 s, about
+**36 minutes** on Blacksand. Until it ends, nobody else may decide the attempt's outcome,
+so an attempt whose worker died is neither retried nor recovered for that long, even if
+its runner finished. After it, the attempt is unknown, and its receipt is read back as a
+late result that never counts. (The dispatcher itself reads its receipt back at once when
+only its answer was lost.)
+
+**Plugin stores aren't migrated.** The refunds plugin's store records its schema version
+(SQLite's `user_version`). A store made by an earlier version, or one this version doesn't
+know, refuses to open (`outdated_store`: "this store was made by an earlier version and
+isn't migrated; recreate it"); a store of this version whose schema was altered refuses
+as `corrupt_store`. Nothing is deployed yet, and the register refuses older schemas the
+same way, so an upgrade means recreating the store. An unknown attempt whose claim is exactly the recorded request
+(`request_sha256 == substrate_request_digest(recorded)`) and whose request granted no
+egress is `contained` (decision 41): it never counts, but stops blocking successors.
+`LocalExecutor` attempts are never contained: it keeps no receipts and has no network
+policy.
+
+Configuration for this substrate: `ExecutionConfig(interpreter=RUNTIME_PYTHON,
+image=RUNTIME_IMAGE)`. `RUNTIME_IMAGE` is the official `python:3.14-slim-trixie` index,
+pinned by digest (Python 3.14.10, with the `sh`, `cat` and GNU `tar` the substrate's
+steps need); `BlacksandExecutor` uses it when a request names no image.
+
+**Operator notes.**
+
+- **The runner is operator-side only.** The executor runs on the operator's runner, a
+  process outside the cluster holding the operator's kubeconfig. EITL's own Pod has no
+  Kubernetes authority and never runs it (decision 35).
+- **Provision once.** Run `blacksand k8s setup --receipts DIR` once on that runner, on a
+  durable local disk, and give the executor the same `DIR`.
+- **One runner and one receipts root per cluster.** The receipts root is the only
+  record of which keys ran; two runners (or two roots) against one cluster could each
+  claim the same key.
+- **Cluster identity.** The runner's `KUBECONFIG` (and `BLACKSAND_KUBECTL`) choose the
+  cluster, and a record names only the node, not the cluster. Keep each receipts root
+  bound to one cluster: never point a root at another kubeconfig or context.
+- **Receipts are never deleted.** They grow by one directory per attempt plus its
+  captured files. Recovery depends on them: a deleted completed receipt would make its
+  key look unclaimed, and a read-back could then run it again.
+- **A root without `READY` is ambiguity, not absence.** An unmounted or unprovisioned
+  root can't show a key unclaimed, so `launched()` answers yes and the attempt is
+  `unknown`.
+- **Nothing says a claimed run has stopped.** A paused `k8s run` can resume after its
+  deadline and only then create its Sandbox, and the runner can't fence it, so a claimed
+  attempt with no record stays `unknown`. Only decision 41's containment lets successors
+  proceed past it.
 
 ## Exit criteria and where they're tested
 

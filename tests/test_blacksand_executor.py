@@ -24,6 +24,8 @@ import pytest
 from eitl.blacksand import (
     PROXY_IMAGE,
     REQUEST_INPUT,
+    RUNTIME_IMAGE,
+    RUNTIME_PYTHON,
     BlacksandExecutor,
     ReceiptStatus,
     RequestChanged,
@@ -31,7 +33,7 @@ from eitl.blacksand import (
     _admit,
 )
 from eitl.canonical import digest_bytes
-from eitl.execution import ExecutionError, RunRequest
+from eitl.execution import ExecutionConfig, ExecutionError, RunRequest
 from eitl.identity import LocalIdentities
 
 FIXTURES = Path(__file__).resolve().parent / "blacksand_fixtures"
@@ -121,7 +123,7 @@ def test_an_attempt_runs_once_and_its_record_names_the_sandbox(lab):
     assert sandbox["runtime_class"] == "blacksand-sandbox" and "gVisor" in sandbox["kernel"]
     assert sandbox["node"] == "lab-node" and sandbox["floor"] and sandbox["canary_reached"] is False
     assert sandbox["policy_sha256"] == "e" * 64 and sandbox["route"] is None
-    assert sandbox["egress"] == "none" and executor.describe()["egress"] == "none"
+    assert sandbox["egress"] == "none" and executor.request_egress(req) == "none"
     assert len(sandbox["record_sha256"]) == 64
     assert record.as_dict()["sandbox"] == sandbox  # what the plugin stores as the run record
     assert executor.launched(req.run_key) and executor.status(req.run_key).state == "completed"
@@ -460,8 +462,9 @@ def test_the_request_path_carries_nothing_beyond_the_request_and_the_profile(lab
     profile's allowlist, private targets only as exact entries."""
     for name, value in SECRETS.items():
         monkeypatch.setenv(name, value)
-    executor = lab.executor(allow=["api.example.com:443"], allow_private=["ledger.internal:8443"])
-    req = request(inputs={"case.json": b"{}", "refunds/attempt.py": b"print(1)"}, timeout_s=90)
+    executor = lab.executor()
+    req = request(inputs={"case.json": b"{}", "refunds/attempt.py": b"print(1)"}, timeout_s=90,
+                  allow=("api.example.com:443",), allow_private=("ledger.internal:8443",))
     record, files = executor.run(req)
 
     (call,) = lab.calls()
@@ -488,7 +491,7 @@ def test_the_request_path_carries_nothing_beyond_the_request_and_the_profile(lab
     assert call["inputs"] == mounted | {
         REQUEST_INPUT: hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":"),
                                                  ensure_ascii=False).encode()).hexdigest()}
-    # Only the profile's exact entries; the private one only as --allow-private.
+    # Only the request's exact entries; the private one only as --allow-private.
     assert values["--allow"] == ["api.example.com:443"]
     assert values["--allow-private"] == ["ledger.internal:8443"]
     # No secret reaches the runner, and the receipts root is the configured one only.
@@ -499,18 +502,24 @@ def test_the_request_path_carries_nothing_beyond_the_request_and_the_profile(lab
     assert record.sandbox["route"] is None and record.sandbox["egress"] == "allowlist"
     assert record.sandbox["allow"] == [{"host": "api.example.com", "port": 443, "private": False},
                                        {"host": "ledger.internal", "port": 8443, "private": True}]
-    assert executor.describe()["allow"] == ["api.example.com:443"]
-    assert executor.describe()["egress"] == "allowlist"
+    assert executor.request_egress(req) == "allowlist"
+    # Egress is the request's alone: the executor's description names none.
+    assert not {"allow", "allow_private", "egress"} & set(executor.describe())
 
 
 @pytest.mark.parametrize("entry", ["*.example.com:443", "10.0.0.1:443", "[::1]:443", "example.com",
                                    "example.com:0", "example.com:65536", "Example.com:443", "a b:443",
                                    "example.com:443/path", "-x.com:443"])
 def test_allowlist_entries_are_exact_hosts_and_ports(lab, entry):
-    with pytest.raises(ValueError):
-        lab.executor(allow=[entry])
-    with pytest.raises(ValueError):
-        lab.executor(allow_private=[entry])
+    executor = lab.executor()
+    for req in (request(allow=(entry,)), request(allow_private=(entry,))):
+        with pytest.raises(ExecutionError):
+            executor.run(req)
+        with pytest.raises(ExecutionError):
+            executor.substrate_request_digest(req)
+    with pytest.raises(ExecutionError):  # each entry once, public or private
+        executor.run(request(allow=("a.example.com:443",), allow_private=("a.example.com:443",)))
+    assert lab.calls() == [] and not executor.launched(KEY)
 
 
 def test_images_are_pinned_by_digest(lab):
@@ -534,18 +543,18 @@ def non_blocking(executor: BlacksandExecutor, recorded: RunRequest) -> bool:
 
 
 def test_a_claim_made_with_an_allowlist_stays_blocking_under_an_empty_policy(lab):
-    allowed = lab.executor(allow=["api.example.com:443"])
+    executor = lab.executor()
+    allowed = request(allow=("api.example.com:443",))
     lab.control(crash_after_claim=True)
     with pytest.raises(RunUnknown):
-        allowed.run(request())
-    empty = lab.executor()
-    status = empty.status(KEY)
-    assert status.state == "claimed" and status.request_sha256 == allowed.substrate_request_digest(request())
-    # Today's empty policy describes "none", but this claim isn't its request.
-    assert empty.describe()["egress"] == "none" and empty.request_egress(request()) == "none"
-    assert empty.substrate_request_digest(request()) != status.request_sha256
-    assert not non_blocking(empty, request())
-    assert allowed.request_egress(request()) == "allowlist" and not non_blocking(allowed, request())
+        executor.run(allowed)
+    status = executor.status(KEY)
+    assert status.state == "claimed" and status.request_sha256 == executor.substrate_request_digest(allowed)
+    # The same request without the allowlist grants "none", but this claim isn't it.
+    assert executor.request_egress(request()) == "none"
+    assert executor.substrate_request_digest(request()) != status.request_sha256
+    assert not non_blocking(executor, request())
+    assert executor.request_egress(allowed) == "allowlist" and not non_blocking(executor, allowed)
 
 
 def test_a_matching_claim_with_no_egress_is_non_blocking_and_nothing_else_is(lab):
@@ -576,6 +585,8 @@ def test_a_completed_records_digest_is_the_requests_substrate_digest(lab):
 # -- the refunds plugin on this executor ------------------------------------------
 
 TARGET = Path(__file__).resolve().parents[1] / "examples" / "refunds"
+# The fake runs commands on this host, so the attempt interpreter is this host's.
+FAKE_EXECUTION = ExecutionConfig(interpreter=(sys.executable,), image=IMAGE)
 IDENTITIES = LocalIdentities({"ana": {"refunds": ["expert"]}, "eng": {"refunds": ["engineer"]}})
 
 
@@ -588,7 +599,7 @@ def _attempt(plugin, key):
 def test_the_refunds_plugin_runs_attempts_on_the_substrate(lab, tmp_path):
     from refunds.plugin import RefundsPlugin
     plugin = RefundsPlugin(TARGET, tmp_path / "plugin.sqlite3", identities=IDENTITIES,
-                           executor=lab.executor())
+                           executor=lab.executor(), execution=FAKE_EXECUTION)
     operation = _attempt(plugin, "k1")
     plugin.run_pending()
     (attempt,) = plugin.get_operation(operation)["attempts"]
@@ -603,7 +614,7 @@ def test_the_refunds_plugin_runs_attempts_on_the_substrate(lab, tmp_path):
 def test_a_lost_runner_or_a_live_run_leaves_the_plugin_attempt_unknown(lab, tmp_path, controls):
     from refunds.plugin import RefundsPlugin
     plugin = RefundsPlugin(TARGET, tmp_path / "plugin.sqlite3", identities=IDENTITIES,
-                           executor=lab.executor())
+                           executor=lab.executor(), execution=FAKE_EXECUTION)
     operation = _attempt(plugin, "k1")
     lab.control(**controls)
     plugin.run_pending()
@@ -647,11 +658,11 @@ def test_the_substrate_request_digest_is_the_real_one(lab, tmp_path):
     cases = [
         (lab.executor(), request()),
         (lab.executor(), request(labels={"operation": "first"}, timeout_s=120, image=IMAGE)),
-        (lab.executor(allow=["api.example.com:443"]), request()),
-        (lab.executor(allow=["api.example.com:443", "b.example.org:8443"],
-                      allow_private=["ledger.internal:8443"]), request("k", *HOSTILE_ARGV)),
-        (lab.executor(allow_private=["ledger.internal:8443"]),
-         request(inputs={"a_b/c+d-1.json": b"\0\xff", "__proto__": b"x"})),
+        (lab.executor(), request(allow=("api.example.com:443",))),
+        (lab.executor(), request("k", *HOSTILE_ARGV, allow=("api.example.com:443", "b.example.org:8443"),
+                                 allow_private=("ledger.internal:8443",))),
+        (lab.executor(), request(inputs={"a_b/c+d-1.json": b"\0\xff", "__proto__": b"x"},
+                                 allow_private=("ledger.internal:8443",))),
     ]
     args = []
     for i, (executor, req) in enumerate(cases):
@@ -665,12 +676,12 @@ def test_the_substrate_request_digest_is_the_real_one(lab, tmp_path):
 def test_a_real_claim_made_with_an_allowlist_is_not_an_empty_policys(lab, tmp_path):
     """The reviewer's case on the real substrate: a durable claim made under an
     allowlist, its runner stopped before any API call, no record."""
-    allowed = lab.executor(allow=["api.example.com:443"])
+    executor, allowed = lab.executor(), request(allow=("api.example.com:443",))
     stage = tmp_path / "stage"
     stage.mkdir()
-    claim = _real("claim", {"args": allowed.run_args(request(), str(stage))[2:]})
-    assert claim["key"] == KEY and claim["request_sha256"] == allowed.substrate_request_digest(request())
-    assert claim["request_sha256"] != lab.executor().substrate_request_digest(request())
+    claim = _real("claim", {"args": executor.run_args(allowed, str(stage))[2:]})
+    assert claim["key"] == KEY and claim["request_sha256"] == executor.substrate_request_digest(allowed)
+    assert claim["request_sha256"] != executor.substrate_request_digest(request())
 
 
 @boundary
@@ -712,46 +723,59 @@ def test_a_real_run_that_lost_its_api_after_dispatch_is_unknown(tmp_path):
 
 # The shared lab cluster's in-use marker, held by whoever runs this test.
 LAB_MARKER = Path(os.environ["EITL_LAB_MARKER"]) if os.environ.get("EITL_LAB_MARKER") else None
-# The default agent image of Blacksand's Kubernetes substrate (Node 24.22.2 on bookworm, with python3), pinned.
-DEEP_IMAGE = os.environ.get("EITL_BLACKSAND_IMAGE", REAL_IMAGE)
+# The attempt runtime: the pinned Python image the executor defaults to.
+DEEP_IMAGE = os.environ.get("EITL_BLACKSAND_IMAGE", RUNTIME_IMAGE)
 
 
 @pytest.mark.deep
 @pytest.mark.skipif(not (BLACKSAND and os.environ.get("BLACKSAND_KUBECTL")),
                     reason="EITL_BLACKSAND (the Blacksand worktree's ./blacksand) and BLACKSAND_KUBECTL")
-def test_a_refunds_attempt_on_a_real_cluster(tmp_path):
+def test_the_refunds_plugin_on_a_real_cluster(tmp_path):
     """Needs the lab cluster to itself: the caller holds its marker ($EITL_LAB_MARKER).
-    The receipts root is provisioned here with `k8s setup --receipts`."""
+    The receipts root is provisioned here with `k8s setup --receipts`. The plugin
+    runs its check and an attempt in the pinned Python runtime, with the configured
+    interpreter, then loses an attempt's answer and reads it back from its receipt."""
     if LAB_MARKER is None or not LAB_MARKER.exists() or os.environ.get("EITL_LAB_HELD") != "1":
         pytest.skip("hold the lab VM's marker, name it in EITL_LAB_MARKER, and set EITL_LAB_HELD=1")
+    from refunds.plugin import RefundsPlugin
     receipts = tmp_path / "receipts"
     subprocess.run([BLACKSAND, "k8s", "setup", f"--receipts={receipts}"], check=True,
                    env={k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "KUBECONFIG",
                                                                      "BLACKSAND_KUBECTL", "LIMA_HOME")})
     executor = BlacksandExecutor([BLACKSAND], receipts, DEEP_IMAGE)
-    from refunds.plugin import VENDORED
-    # Staged as the plugin stages a tree: the target's code and the one vendored platform module.
-    staged = {f"refunds/{p.name}": p.read_bytes() for p in sorted((TARGET / "refunds").glob("*.py"))} | {
-        path: (Path(__file__).resolve().parents[1] / "src/eitl" / name).read_bytes()
-        for path, name in VENDORED.items()}
-    case = json.loads((TARGET / "cases/cases.jsonl").read_text().splitlines()[0])
-    req = RunRequest(
-        run_key=f"eitl-deep/{os.getpid()}/{case['case_id']}/0",
-        command=("python3", "-I", "inputs/refunds/attempt.py"),
-        inputs=staged | {
-            "case.json": json.dumps(case, sort_keys=True).encode(),
-            "rules.toml": (TARGET / "rules/refunds.toml").read_bytes(),
-            "prompt.md": (TARGET / "prompts/classify.md").read_bytes(),
-            "run.json": json.dumps({"provider": "fake-keyword", "model": "fake-keyword-1"}).encode(),
-        },
-        timeout_s=120,
-    )
-    record, files = executor.run(req)
-    assert record.status == "succeeded", (record.sandbox["error"], files.get("logs/stderr"))
-    assert record.per_run_isolation is True and record.cleanup == "removed"
-    assert record.sandbox["egress"] == "none" and record.sandbox["route"] is None
-    assert "out/decision.json" in files
-    assert not any(name.startswith("inputs/") for name in files)
-    # The same key again: answered from the receipt, nothing launched.
-    assert executor.run(req) == (record, files)
-    assert executor.status(req.run_key).state == "completed"
+    plugin = RefundsPlugin(TARGET, tmp_path / "plugin.sqlite3", identities=IDENTITIES, executor=executor,
+                           execution=ExecutionConfig(interpreter=RUNTIME_PYTHON))
+    check = plugin.check([], base_ref=plugin.describe()["source_ref"], idempotency_key=f"deep-{os.getpid()}")
+    assert check["passed"], check["fast_tests"]
+    assert check["execution"]["config"]["interpreter"] == list(RUNTIME_PYTHON)
+
+    def attempt(key, cases=("case_001",)):
+        op = plugin.submit_run({"kind": "baseline", "check_evidence_id": check["id"], "case_ids": list(cases),
+                                "repeats": 1}, idempotency_key=f"{key}-{os.getpid()}")
+        plugin.run_pending()
+        (result,) = plugin.get_operation(op)["attempts"]
+        return op, result
+
+    op, result = attempt("deep")
+    record = plugin._record(result["run_record_id"], "run_record")
+    assert result["status"] == "succeeded" and result["counts_for_approval"], record["sandbox"]["error"]
+    assert result["per_run_isolation"] is True and record["cleanup"] == "removed"
+    assert record["sandbox"]["egress"] == "none" and record["sandbox"]["route"] is None
+    assert record["image"] == DEEP_IMAGE and record["sandbox"]["image_resolved"] == DEEP_IMAGE
+    assert result["output_digest"] and "out/decision.json" in record["effects"]
+    assert executor.status(f"{op}/case_001/0").state == "completed"
+
+    # The runner finishes, but its answer never arrives: read back, stored, counted.
+    real, lost = executor._call, []
+
+    def lose_first_run_answer(cli, *args):
+        answer = real(cli, *args)
+        if "run" in cli and not lost:
+            lost.append(answer[0])
+            return None, b""
+        return answer
+    executor._call = lose_first_run_answer
+    op, result = attempt("deep-lost", ("case_002",))
+    assert lost and result["status"] == "succeeded" and result["counts_for_approval"]
+    record = plugin._record(result["run_record_id"], "run_record")
+    assert record["request_digest"] == plugin._recorded_request(op, "case_002", 0).digest()

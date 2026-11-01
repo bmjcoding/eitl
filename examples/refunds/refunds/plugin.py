@@ -8,8 +8,17 @@ their own digest (a "ref"). A tree holds everything that executes (the target's
 code, the provider interface it imports, rules and prompt) as well as its data.
 A candidate is a base tree with patches applied. Checks and attempts run from a
 staged copy of the stored tree, never from files on the host, and a check is
-bound to the tree, the runtime and the model route, so changing any of them
-makes the check stale.
+bound to the tree, the runtime, the execution configuration (interpreter, image,
+egress allowlist) and the model route, so changing any of them makes the check
+stale.
+
+An attempt's full run request is recorded before it is dispatched. If its
+result is lost, the executor's receipt is read back with exactly that request:
+the dispatcher stores the original result; anyone later appends it as a late
+result to an attempt that is already unknown, which never counts. An unknown
+attempt whose claim is that recorded request, made with no egress, is marked
+contained (decision 41): it still never counts, but no longer holds back
+successor work.
 """
 
 import hashlib
@@ -17,7 +26,7 @@ import json
 import logging
 import secrets
 import sqlite3
-import sys
+import time
 import tomllib
 from contextlib import contextmanager
 from datetime import timedelta
@@ -26,7 +35,7 @@ from pathlib import Path
 from eitl import golden
 from eitl.canonical import canonical_json, digest, digest_bytes
 from eitl.evidence import REUSE_UNAVAILABLE
-from eitl.execution import Executor, RunRequest
+from eitl.execution import ExecutionConfig, ExecutionError, Executor, RunRecord, RunRequest
 from eitl.identity import EXPERTS, IdentityAdapter, UnknownIdentity
 from eitl.ids import new_id, timestamp, utc_now
 from eitl.plugin import PROTOCOL_VERSION, PluginRefused
@@ -46,9 +55,22 @@ MAX_PATCH_BYTES = 64 * 1024
 MAX_REPEATS = 10
 GRADED_FIELDS = ("decision", "reason_code")
 GRADER_VERSION = "exact-match-1"
-# How long a claimed attempt belongs to the worker that claimed it. After that,
-# a claim without a receipt is unknown to everyone; before it, only to its owner.
-ATTEMPT_LEASE = timedelta(seconds=120)
+# Every check and attempt runs with this timeout.
+ATTEMPT_TIMEOUT_S = 60
+# An attempt's claim belongs to the worker that claimed it for the request's
+# timeout plus the executor's runner allowance (runner_allowance_s: the time
+# its runner may take around the command); executors that don't say get this.
+# After that a claim without a receipt is unknown to everyone, and its owner can
+# no longer store a result as the receipt: a result then is a late one.
+DEFAULT_RUNNER_ALLOWANCE_S = 60
+# Reading a lost result back (a status, then the replay of a completed key, which
+# launches nothing) takes at most this long, cancellation included; within a
+# sweep, at most what is left of the sweep's own budget.
+READBACK_BUDGET_S = 60.0
+MIN_READ_S = 0.5  # less than this left: don't start a read
+# The sweep asks an unknown attempt's receipt again after this, doubling each
+# time up to the maximum, so old unknowns don't crowd out new ones.
+RECOVERY_BACKOFF_S, RECOVERY_BACKOFF_MAX_S = 60, 6 * 3600
 TIERS = ("full", "cached")
 INVALID = "invalid_output"  # exported in place of a target value outside its enum
 # What each configured provider reports about itself: model metadata an attempt
@@ -58,33 +80,113 @@ ROUTES = {"fake-keyword": {"provider": "fake", "transport": "in-process", "route
 RUN_FIELDS = {"kind", "check_evidence_id", "case_ids", "repeats"}
 
 _SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS blobs (digest TEXT PRIMARY KEY, data BLOB NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS trees (ref TEXT PRIMARY KEY, manifest TEXT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY, kind TEXT NOT NULL, body TEXT NOT NULL)",
-    """CREATE TABLE IF NOT EXISTS operations (
+    "CREATE TABLE blobs (digest TEXT PRIMARY KEY, data BLOB NOT NULL)",
+    "CREATE TABLE trees (ref TEXT PRIMARY KEY, manifest TEXT NOT NULL)",
+    "CREATE TABLE records (id TEXT PRIMARY KEY, kind TEXT NOT NULL, body TEXT NOT NULL)",
+    # Operations, attempts and attempt events are WITHOUT ROWID: a hidden rowid
+    # would let INSERT OR REPLACE with an existing rowid and a new key delete a
+    # row without any key colliding (as in the register).
+    """CREATE TABLE operations (
          id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE, request_digest TEXT NOT NULL,
-         request TEXT NOT NULL, status TEXT NOT NULL, evidence_id TEXT, created_at TEXT NOT NULL)""",
+         request TEXT NOT NULL, status TEXT NOT NULL, evidence_id TEXT, created_at TEXT NOT NULL)
+         WITHOUT ROWID""",
     # An attempt's claim (status 'started', owner, lease) and its receipt (the
     # record) are durable: a restarted worker neither reruns a claimed attempt
     # nor loses a recorded result. A claim with no receipt is 'unknown'.
-    """CREATE TABLE IF NOT EXISTS attempts (
+    """CREATE TABLE attempts (
          operation_id TEXT NOT NULL, case_id TEXT NOT NULL, repeat INTEGER NOT NULL,
          status TEXT NOT NULL, record TEXT, owner TEXT, lease_until TEXT,
-         PRIMARY KEY (operation_id, case_id, repeat))""",
+         PRIMARY KEY (operation_id, case_id, repeat)) WITHOUT ROWID""",
+    # What happened to an attempt besides its claim and receipt, insert-only:
+    # 'requested', the full run request, before it is dispatched; 'contained', an
+    # unknown attempt whose claim is that request with no egress; 'resolved', a
+    # late result for an unknown attempt. Inputs are blob digests.
+    """CREATE TABLE attempt_events (
+         operation_id TEXT NOT NULL, case_id TEXT NOT NULL, repeat INTEGER NOT NULL,
+         event TEXT NOT NULL CHECK (event IN ('requested', 'contained', 'resolved')),
+         body TEXT NOT NULL, at TEXT NOT NULL,
+         PRIMARY KEY (operation_id, case_id, repeat, event)) WITHOUT ROWID""",
+    # When the sweep last asked an unknown attempt's receipt, and how often:
+    # bookkeeping for its backoff, not history.
+    """CREATE TABLE attempt_polls (
+         operation_id TEXT NOT NULL, case_id TEXT NOT NULL, repeat INTEGER NOT NULL,
+         polls INTEGER NOT NULL, next_at TEXT NOT NULL,
+         PRIMARY KEY (operation_id, case_id, repeat)) WITHOUT ROWID""",
+    """CREATE TRIGGER attempt_events_follow_the_attempt BEFORE INSERT ON attempt_events
+         WHEN (SELECT status FROM attempts WHERE operation_id = NEW.operation_id
+               AND case_id = NEW.case_id AND repeat = NEW.repeat)
+              IS NOT (CASE NEW.event WHEN 'requested' THEN 'started' ELSE 'unknown' END)
+         BEGIN SELECT RAISE(ABORT, 'a request is recorded while claimed; the rest only once unknown'); END""",
+    """CREATE TRIGGER attempt_events_are_never_changed BEFORE UPDATE ON attempt_events
+         BEGIN SELECT RAISE(ABORT, 'attempt events are insert-only'); END""",
+    """CREATE TRIGGER attempt_events_are_never_deleted BEFORE DELETE ON attempt_events
+         BEGIN SELECT RAISE(ABORT, 'attempt events are insert-only'); END""",
+    # A receipt, or unknown, is final: a late result is an event, never a rewrite.
+    """CREATE TRIGGER settled_attempts_stay_settled BEFORE UPDATE OF status, record ON attempts
+         WHEN OLD.status NOT IN ('pending', 'started')
+         BEGIN SELECT RAISE(ABORT, 'a settled or unknown attempt never changes'); END""",
+    # No row of these is ever replaced: an insert that collides with an existing
+    # key is refused before INSERT OR REPLACE could delete the row (a fresh
+    # connection's recursive_triggers is off, so no DELETE trigger would fire).
+    *(f"""CREATE TRIGGER {table}_are_never_replaced BEFORE INSERT ON {table}
+         WHEN EXISTS (SELECT 1 FROM {table} WHERE {" AND ".join(f"{c} = NEW.{c}" for c in key)})
+         BEGIN SELECT RAISE(ABORT, '{table} rows are never replaced'); END"""
+      for table, key in (("operations", ("id",)), ("attempts", ("operation_id", "case_id", "repeat")),
+                         ("attempt_events", ("operation_id", "case_id", "repeat", "event")))),
+    """CREATE TRIGGER operations_keys_are_never_replaced BEFORE INSERT ON operations
+         WHEN EXISTS (SELECT 1 FROM operations WHERE idempotency_key = NEW.idempotency_key)
+         BEGIN SELECT RAISE(ABORT, 'operations rows are never replaced'); END""",
     # The same for checks submitted with an idempotency key.
-    """CREATE TABLE IF NOT EXISTS check_receipts (
+    """CREATE TABLE check_receipts (
          idempotency_key TEXT PRIMARY KEY, request_digest TEXT NOT NULL, record_id TEXT)""",
-    """CREATE TABLE IF NOT EXISTS grants (
+    """CREATE TABLE grants (
          token_hash TEXT PRIMARY KEY, person TEXT NOT NULL, case_id TEXT NOT NULL,
          expires_at TEXT NOT NULL)""",
-    """CREATE TABLE IF NOT EXISTS fixtures (
+    """CREATE TABLE fixtures (
          case_id TEXT PRIMARY KEY, body TEXT NOT NULL, expected TEXT NOT NULL)""",
     # Terminal operations never restart, whatever the code above does.
-    """CREATE TRIGGER IF NOT EXISTS terminal_operations_stay_terminal
+    """CREATE TRIGGER terminal_operations_stay_terminal
          BEFORE UPDATE OF status ON operations
          WHEN OLD.status IN ('succeeded', 'failed', 'cancelled')
          BEGIN SELECT RAISE(ABORT, 'terminal operations never restart'); END""",
 )
+
+
+# The store's schema version, kept in SQLite's user_version. A store with any
+# other version (an earlier one, which never set it, or one this code doesn't
+# know) is refused: stores aren't migrated, they're recreated (README).
+STORE_VERSION = 2
+
+
+def _open_store(path) -> sqlite3.Connection:
+    """Open the plugin's store, creating it if new, and check it on every open,
+    before anything is written: its schema version is this code's, and its
+    tables and triggers are exactly the ones above, or it refuses to open (the
+    register's approach). An object with an expected name but other SQL is a
+    mismatch, never blessed by name."""
+    db = sqlite3.connect(path, isolation_level=None, timeout=10, check_same_thread=False)
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if not db.execute("SELECT 1 FROM sqlite_master").fetchone():  # a new, empty store
+            for statement in _SCHEMA:
+                db.execute(statement)
+            db.execute(f"PRAGMA user_version = {STORE_VERSION}")
+        elif version != STORE_VERSION:
+            raise PluginRefused("outdated_store", (
+                "this store was made by an earlier version and isn't migrated; recreate it"
+                if version < STORE_VERSION else
+                f"this store has schema version {version}, which this version doesn't know; recreate it"))
+        stored = {sql for (sql,) in db.execute(
+            "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name <> 'sqlite_sequence'")}
+        if stored != set(_SCHEMA):
+            raise PluginRefused("corrupt_store", "the plugin store's schema or triggers were altered")
+    except BaseException:
+        db.execute("ROLLBACK")
+        db.close()
+        raise
+    db.execute("COMMIT")
+    return db
 
 
 class RefundsPlugin:
@@ -95,6 +197,7 @@ class RefundsPlugin:
         *,
         identities: IdentityAdapter,
         executor: Executor,
+        execution: ExecutionConfig,
         provider: str = "fake-keyword",
         model: str = "fake-keyword-1",
         seed: int | None = None,
@@ -103,16 +206,16 @@ class RefundsPlugin:
     ):
         self._identities = identities
         self._executor = executor
+        if not isinstance(execution, ExecutionConfig):
+            raise TypeError("execution is an ExecutionConfig")
+        self._config = execution
         # The model route; a seed selects the fake model's reproducible nondeterminism.
         self._provider = {"provider": provider, "model": model} | (
             {"seed": seed} if seed is not None else {})
         self._owner = secrets.token_hex(8)  # this worker, for attempt claims
         self._clock = clock
         self._grant_ttl = grant_ttl
-        self._db = sqlite3.connect(store_path, isolation_level=None, timeout=10,
-                                   check_same_thread=False)
-        for statement in _SCHEMA:
-            self._db.execute(statement)
+        self._db = _open_store(store_path)
         target = Path(target_dir)
         files = {p: (target / p).read_bytes() for p in DATA_FILES}
         files |= {f"refunds/{f.name}": f.read_bytes() for f in sorted((target / "refunds").glob("*.py"))}
@@ -129,6 +232,7 @@ class RefundsPlugin:
             "source_ref": self._source_ref,
             "capabilities": {"determinism": "unproven", "cached_tiers": [], "agentic": False},
             "executor": executor.describe(),
+            "execution": execution.as_dict(),
             "model": dict(self._provider),
             "grader_version": GRADER_VERSION,
         }
@@ -326,9 +430,20 @@ class RefundsPlugin:
         return record
 
     def _execution(self, ref: str) -> dict:
-        """Everything that decides behaviour: the tree, the runtime and the model route."""
-        execution = {"tree": ref, "runtime": self._executor.describe(), "model": self._provider}
+        """Everything that decides behaviour: the tree, the runtime, the execution
+        configuration (interpreter, image, egress) and the model route."""
+        execution = {"tree": ref, "runtime": self._executor.describe(), "config": self._config.as_dict(),
+                     "model": self._provider}
         return {"execution": execution, "execution_digest": digest(execution)}
+
+    def _run_request(self, run_key: str, script: str, inputs: dict[str, bytes],
+                     labels: dict | None = None) -> RunRequest:
+        """A run of one of the tree's scripts, as the bound execution configuration says:
+        its interpreter (in the runtime, never this host's), image and allowlist."""
+        config = self._config
+        return RunRequest(run_key=run_key, command=(*config.interpreter, "-I", script), inputs=inputs,
+                          image=config.image, timeout_s=ATTEMPT_TIMEOUT_S, labels=labels or {},
+                          allow=config.allow, allow_private=config.allow_private)
 
     def _staged_code(self, ref: str) -> dict[str, bytes]:
         tree = self._tree(ref)
@@ -338,10 +453,9 @@ class RefundsPlugin:
     def _run_check(self, ref: str, run_key: str):
         """Fast tests and invariants, run from the candidate's own code in the sandbox."""
         cases = [{k: c[k] for k in PUBLIC_FIELDS} for c in self._cases(ref).values()]
-        record, files = self._executor.run(RunRequest(
-            run_key=run_key,
-            command=(sys.executable, "-I", "inputs/refunds/check_main.py"),
-            inputs=self._staged_code(ref) | {
+        record, files = self._executor.run(self._run_request(
+            run_key, "inputs/refunds/check_main.py",
+            self._staged_code(ref) | {
                 "rules.toml": self._file(ref, "rules/refunds.toml"),
                 "prompt.md": self._file(ref, "prompts/classify.md"),
                 "cases.json": canonical_json(cases),
@@ -445,14 +559,17 @@ class RefundsPlugin:
                 self._finish(op)
             elif action == "lost":
                 # Claimed earlier, but its result was never stored: it may have
-                # run, so it is never run again.
-                self._attempt_unknown(op, *attempt)
+                # run, so it is never run again. Unknown, and its receipt is read
+                # back (a result found now is late and doesn't count).
+                self._settle(op, *attempt, dispatcher=False)
             elif self._claim(op, *attempt):
                 try:
                     self._run_attempt(op, *attempt)
                 except Exception as exc:
                     if self._executor.launched(_run_key(op, *attempt)):
-                        self._attempt_unknown(op, *attempt)
+                        # Its answer was lost: read the receipt back with the
+                        # recorded request, else unknown.
+                        self._settle(op, *attempt, dispatcher=True)
                     else:
                         # Nothing ran (a full disk while preparing, say): a visible,
                         # retryable failure, so this operation ends and the queue
@@ -485,9 +602,12 @@ class RefundsPlugin:
                 return "finish", op, None
         return None
 
+    def _lease_until(self, timeout_s: int) -> str:
+        return timestamp(self._clock() + attempt_lease(self._executor, timeout_s))
+
     def _claim(self, operation_id, case_id, repeat) -> bool:
         """Durably claim a pending attempt before anything can run it."""
-        lease = timestamp(self._clock() + ATTEMPT_LEASE)
+        lease = self._lease_until(ATTEMPT_TIMEOUT_S)
         with self._tx():
             self._db.execute("UPDATE operations SET status = 'running' WHERE id = ? "
                              "AND status = 'queued'", (operation_id,))
@@ -511,10 +631,9 @@ class RefundsPlugin:
         run_key = _run_key(operation_id, case_id, repeat)
         idempotency_key = self._db.execute(
             "SELECT idempotency_key FROM operations WHERE id = ?", (operation_id,)).fetchone()[0]
-        run = RunRequest(
-            run_key=run_key,
-            command=(sys.executable, "-I", "inputs/refunds/attempt.py"),
-            inputs=self._staged_code(ref) | {
+        run = self._run_request(
+            run_key, "inputs/refunds/attempt.py",
+            self._staged_code(ref) | {
                 "case.json": canonical_json(case),
                 "rules.toml": self._file(ref, "rules/refunds.toml"),
                 "prompt.md": self._file(ref, "prompts/classify.md"),
@@ -524,37 +643,212 @@ class RefundsPlugin:
                     {"draw": f"{idempotency_key}/{case_id}/{repeat}"} if "seed" in self._provider
                     else {})),
             },
-            labels={"operation": operation_id, "case": case_id, "repeat": str(repeat)},
+            {"operation": operation_id, "case": case_id, "repeat": str(repeat)},
         )
+        if not self._record_request(operation_id, case_id, repeat, run):
+            return  # no longer this worker's claim: nothing was dispatched
         record, files = self._executor.run(run)
-        usage = json.loads(files.get("out/model_calls.json", b"[]"))
-        with self._tx():  # the receipt: captured files, run record and result together
-            stored = {path: self._put_blob(data) for path, data in files.items()}
-            run_record = self._put_record("run_record", record.as_dict())
-            self._store_attempt(operation_id, case_id, repeat, record.status, {
-                "case_id": case_id,
-                "repeat": repeat,
-                "status": record.status,
-                "sandbox_id": record.sandbox_id,
-                "substrate": record.substrate,
-                "per_run_isolation": record.per_run_isolation,
-                "run_record_id": run_record["id"],
-                "inputs_digest": digest(record.input_digests),
-                "output_digest": stored.get("out/decision.json"),
-                "effects_digest": record.effects_digest,
-                "files": stored,
-                "model": [self._usage(u) for u in usage if isinstance(u, dict)],
-                "counts_for_approval": record.status == "succeeded",
-            })
+        if not self._store_result(operation_id, case_id, repeat, record, files):
+            # Its claim became unknown while it ran (past its lease): a late result.
+            self._close_unknown(operation_id, case_id, repeat, result=(record, files))
         log.info("attempt %s %s", run.run_key, record.status)
 
-    def _store_attempt(self, operation_id, case_id, repeat, status, attempt):
-        # Only this worker's live claim takes the receipt; a late result after
-        # the claim became unknown doesn't rewrite it (its run record is kept).
-        self._db.execute(
+    def _store_result(self, operation_id, case_id, repeat, record: RunRecord, files: dict) -> bool:
+        """The receipt: captured files, run record and result together, on this
+        worker's live claim only. Whether it was stored."""
+        with self._tx():
+            return self._store_attempt(operation_id, case_id, repeat, record.status,
+                                       self._result(case_id, repeat, record, files))
+
+    def _result(self, case_id, repeat, record: RunRecord, files: dict) -> dict:
+        """An attempt's result, its files and run record kept (inside a transaction)."""
+        usage = json.loads(files.get("out/model_calls.json", b"[]"))
+        stored = {path: self._put_blob(data) for path, data in files.items()}
+        run_record = self._put_record("run_record", record.as_dict())
+        return {
+            "case_id": case_id,
+            "repeat": repeat,
+            "status": record.status,
+            "sandbox_id": record.sandbox_id,
+            "substrate": record.substrate,
+            "per_run_isolation": record.per_run_isolation,
+            "run_record_id": run_record["id"],
+            "inputs_digest": digest(record.input_digests),
+            "output_digest": stored.get("out/decision.json"),
+            "effects_digest": record.effects_digest,
+            "files": stored,
+            "model": [self._usage(u) for u in usage if isinstance(u, dict)],
+            "counts_for_approval": record.status == "succeeded",
+        }
+
+    def _store_attempt(self, operation_id, case_id, repeat, status, attempt) -> bool:
+        # Only this worker's live claim, its lease unexpired, takes the receipt.
+        # Past the lease the attempt already reads as unknown to everyone, so a
+        # result then is late: the caller appends it as an event, never counted.
+        return self._db.execute(
             "UPDATE attempts SET status = ?, record = ? WHERE operation_id = ? AND case_id = ? "
-            "AND repeat = ? AND status = 'started' AND owner = ?",
-            (status, canonical_json(attempt).decode(), operation_id, case_id, repeat, self._owner))
+            "AND repeat = ? AND status = 'started' AND owner = ? AND lease_until > ?",
+            (status, canonical_json(attempt).decode(), operation_id, case_id, repeat, self._owner,
+             timestamp(self._clock()))
+        ).rowcount == 1
+
+    # -- lost results: the recorded request, read-back and containment ---------
+
+    def _record_request(self, operation_id, case_id, repeat, run: RunRequest) -> bool:
+        """Durably record the full run request before it is dispatched, on this
+        worker's live, unexpired claim only, and set its lease from the request's
+        own timeout. Whether it was recorded."""
+        with self._tx():
+            if self._db.execute(
+                    "UPDATE attempts SET lease_until = ? WHERE operation_id = ? AND case_id = ? AND repeat = ? "
+                    "AND status = 'started' AND owner = ? AND lease_until > ?",
+                    (self._lease_until(run.timeout_s), operation_id, case_id, repeat, self._owner,
+                     timestamp(self._clock()))).rowcount != 1:
+                return False
+            self._event(operation_id, case_id, repeat, "requested", {
+                "run_key": run.run_key, "command": list(run.command),
+                "inputs": {name: self._put_blob(data) for name, data in sorted(run.inputs.items())},
+                "image": run.image, "timeout_s": run.timeout_s, "labels": dict(run.labels),
+                "allow": list(run.allow), "allow_private": list(run.allow_private),
+                "digest": run.digest()})
+            return True
+
+    def _event(self, operation_id, case_id, repeat, event: str, body: dict) -> None:
+        self._db.execute("INSERT INTO attempt_events VALUES (?, ?, ?, ?, ?, ?)",
+                         (operation_id, case_id, repeat, event, canonical_json(body).decode(),
+                          timestamp(self._clock())))
+
+    def _events(self, operation_id, case_id, repeat) -> dict[str, dict]:
+        return {event: json.loads(body) for event, body in self._db.execute(
+            "SELECT event, body FROM attempt_events WHERE operation_id = ? AND case_id = ? AND repeat = ?",
+            (operation_id, case_id, repeat))}
+
+    def _recorded_request(self, operation_id, case_id, repeat) -> RunRequest | None:
+        """The run request recorded before dispatch, exactly, or None if there is
+        none or it can't be rebuilt byte for byte."""
+        body = self._events(operation_id, case_id, repeat).get("requested")
+        if body is None:
+            return None
+        try:
+            request = RunRequest(
+                run_key=body["run_key"], command=tuple(body["command"]),
+                inputs={name: self._blob(key) for name, key in body["inputs"].items()},
+                image=body["image"], timeout_s=body["timeout_s"], labels=body["labels"],
+                allow=tuple(body["allow"]), allow_private=tuple(body["allow_private"]))
+        except (PluginRefused, KeyError, TypeError, AttributeError):
+            return None
+        if request.digest() != body["digest"] or request.run_key != _run_key(operation_id, case_id, repeat):
+            return None
+        return request
+
+    def _read_back(self, recorded: RunRequest | None, until: float | None = None):
+        """(receipt status, (record, files) or None) for a recorded request, from an
+        executor that keeps receipts. run() is called only for a key whose receipt
+        is completed, so it replays that receipt and never launches; an unclaimed
+        or unreadable key is never run from here. A record that isn't a quiescent,
+        matching outcome of the recorded request raises, so it reads as no result.
+        Status and replay share one deadline (time.monotonic), each given only what
+        is left of it: READBACK_BUDGET_S, or less if `until` comes first."""
+        status_of = getattr(self._executor, "status", None)
+        if recorded is None or status_of is None:
+            return None, None  # nothing recorded, or no receipts to read (LocalExecutor)
+        until = min(until if until is not None else float("inf"), time.monotonic() + READBACK_BUDGET_S)
+        if until - time.monotonic() < MIN_READ_S:
+            return None, None
+        try:
+            status = status_of(recorded.run_key, budget_s=until - time.monotonic())
+        except Exception:  # noqa: BLE001 - unreadable: nothing is known
+            return None, None
+        if status.state != "completed" or until - time.monotonic() < MIN_READ_S:
+            return status, None
+        try:
+            return status, self._executor.run(recorded, budget_s=until - time.monotonic())
+        except Exception:  # noqa: BLE001 - not a known outcome of this request
+            return status, None
+
+    def _contained(self, status, recorded: RunRequest | None) -> dict | None:
+        """Decision 41: the key's claim is exactly the recorded request, and that
+        request granted no egress. Anything it can't show is None (blocking)."""
+        if status is None or recorded is None or status.request_sha256 is None:
+            return None
+        try:
+            if (status.request_sha256 != self._executor.substrate_request_digest(recorded)
+                    or self._executor.request_egress(recorded) != "none"):
+                return None
+        except (ExecutionError, AttributeError):
+            return None
+        return {"request_sha256": status.request_sha256, "egress": "none"}
+
+    def _settle(self, operation_id, case_id, repeat, *, dispatcher: bool, until: float | None = None) -> None:
+        """A launched attempt with no stored result. The dispatcher, still holding
+        its claim, stores the original result if its receipt can be read back.
+        Otherwise the attempt is unknown: a result read back now is appended as a
+        late result, never counted; with none, it may be contained."""
+        recorded = self._recorded_request(operation_id, case_id, repeat)
+        status, result = self._read_back(recorded, until)
+        if result and dispatcher and self._store_result(operation_id, case_id, repeat, *result):
+            log.info("attempt %s read back from its receipt", recorded.run_key)
+            return
+        self._close_unknown(operation_id, case_id, repeat, result=result,
+                            contained=None if result else self._contained(status, recorded))
+
+    def _close_unknown(self, operation_id, case_id, repeat, *, result=None, contained=None) -> None:
+        """Make a launched attempt unknown if it isn't settled yet, then append a
+        late result (never counted) or, failing that, containment. Each once."""
+        self._attempt_unknown(operation_id, case_id, repeat)
+        with self._tx():
+            row = self._db.execute(
+                "SELECT status FROM attempts WHERE operation_id = ? AND case_id = ? AND repeat = ?",
+                (operation_id, case_id, repeat)).fetchone()
+            events = self._events(operation_id, case_id, repeat)
+            if not row or row[0] != "unknown" or "resolved" in events:
+                return
+            if result:
+                self._event(operation_id, case_id, repeat, "resolved",
+                            self._result(case_id, repeat, *result) | {"counts_for_approval": False})
+            elif contained and "contained" not in events:
+                self._event(operation_id, case_id, repeat, "contained", contained)
+
+    def recover_attempts(self, *operation_ids: str, limit: int | None = None,
+                         budget_s: float | None = None) -> int:
+        """Settle, from the executor's receipts, what can be settled of these
+        operations' attempts that are unknown (or claimed past their lease)
+        without a late result (see _settle). Nothing is ever dispatched: run() is
+        called only for a completed receipt, and every read has a short deadline.
+
+        Bounded for the reconcile sweep: with `limit`, only attempts that are due,
+        the most overdue first, at most `limit` of them, all of the receipt work
+        (status, replay, cancellation) done within `budget_s`. An attempt is due
+        from when it became unknown (its lease's end, if it expired unrecorded;
+        a row with neither counts as due now), then again after its backoff
+        (RECOVERY_BACKOFF_S, doubling), set before each ask. So new arrivals never
+        outrank an overdue retry, and one that hangs or keeps failing can't
+        starve the rest. Without a limit (an explicit call), every one now.
+        Returns how many were asked."""
+        now = timestamp(self._clock())
+        marks = ",".join("?" * len(operation_ids))
+        rows = self._db.execute(
+            "SELECT a.operation_id, a.case_id, a.repeat, coalesce(p.next_at, CASE WHEN a.status = 'started' "
+            "THEN a.lease_until END, ?), coalesce(p.polls, 0) "
+            f"FROM attempts a LEFT JOIN attempt_polls p USING (operation_id, case_id, repeat) "
+            f"WHERE a.operation_id IN ({marks}) AND (a.status = 'unknown' OR (a.status = 'started' "
+            "AND a.lease_until <= ?)) AND NOT EXISTS (SELECT 1 FROM attempt_events e "
+            "WHERE e.operation_id = a.operation_id AND e.case_id = a.case_id AND e.repeat = a.repeat "
+            "AND e.event = 'resolved') ORDER BY 4, 1, 2, 3", (now, *operation_ids, now)).fetchall()
+        if limit is not None:
+            rows = [r for r in rows if r[3] <= now][:limit]
+        until, asked = None if budget_s is None else time.monotonic() + budget_s, 0
+        for operation_id, case_id, repeat, _, polls in rows:
+            if until is not None and until - time.monotonic() < MIN_READ_S:
+                break
+            backoff = min(RECOVERY_BACKOFF_S * 2 ** min(polls, 20), RECOVERY_BACKOFF_MAX_S)
+            self._db.execute(
+                "INSERT INTO attempt_polls VALUES (?, ?, ?, 1, ?) ON CONFLICT DO UPDATE SET "
+                "polls = polls + 1, next_at = excluded.next_at",
+                (operation_id, case_id, repeat, timestamp(self._clock() + timedelta(seconds=backoff))))
+            self._settle(operation_id, case_id, repeat, dispatcher=False, until=until)
+            asked += 1
+        return asked
 
     def _attempt_error(self, operation_id, case_id, repeat, error: str):
         self._close_attempt(operation_id, case_id, repeat, "error", error, True)
@@ -566,10 +860,14 @@ class RefundsPlugin:
     def _close_attempt(self, operation_id, case_id, repeat, status, error, retryable):
         record = {"case_id": case_id, "repeat": repeat, "status": status, "error": error,
                   "retryable": retryable, "files": {}, "model": [], "counts_for_approval": False}
-        self._db.execute(
-            "UPDATE attempts SET status = ?, record = ? WHERE operation_id = ? "
-            "AND case_id = ? AND repeat = ? AND status IN ('pending', 'started')",
-            (status, canonical_json(record).decode(), operation_id, case_id, repeat))
+        with self._tx():
+            closed = self._db.execute(
+                "UPDATE attempts SET status = ?, record = ? WHERE operation_id = ? "
+                "AND case_id = ? AND repeat = ? AND status IN ('pending', 'started')",
+                (status, canonical_json(record).decode(), operation_id, case_id, repeat)).rowcount
+            if closed and status == "unknown":  # due for a read-back from now
+                self._db.execute("INSERT OR IGNORE INTO attempt_polls VALUES (?, ?, ?, 0, ?)",
+                                 (operation_id, case_id, repeat, timestamp(self._clock())))
         log.warning("attempt %s/%s/%s %s: %s", operation_id, case_id, repeat, status, error)
 
     def _finish(self, operation_id):
@@ -598,7 +896,11 @@ class RefundsPlugin:
 
     def _finish_cancel(self, operation_id):
         with self._tx():
-            # Claims this worker left without a receipt may have run: unknown, not cancelled.
+            # Claims this worker left without a receipt may have run: unknown, not cancelled,
+            # and due for a read-back from now.
+            self._db.execute("INSERT OR IGNORE INTO attempt_polls SELECT operation_id, case_id, repeat, 0, ? "
+                             "FROM attempts WHERE operation_id = ? AND status = 'started'",
+                             (timestamp(self._clock()), operation_id))
             self._db.execute("UPDATE attempts SET status = 'unknown' WHERE operation_id = ? "
                              "AND status = 'started'", (operation_id,))
             self._db.execute("UPDATE attempts SET status = 'cancelled' WHERE operation_id = ? "
@@ -617,9 +919,17 @@ class RefundsPlugin:
         ):
             if status == "started" and lease_until and lease_until <= now:
                 status = "unknown"
-            out.append(json.loads(record) if record else {
+            attempt = json.loads(record) if record else {
                 "case_id": case_id, "repeat": repeat, "status": status,
-                "counts_for_approval": False})
+                "counts_for_approval": False}
+            if status == "unknown":
+                events = self._events(operation_id, case_id, repeat)
+                if "contained" in events:
+                    attempt["contained"] = events["contained"]
+                if "resolved" in events:  # what the late result was; it never counts
+                    late = events["resolved"]
+                    attempt["late"] = {"status": late["status"], "run_record_id": late["run_record_id"]}
+            out.append(attempt)
         return out
 
     def get_operation(self, operation_id: str) -> dict:
@@ -832,6 +1142,11 @@ class RefundsPlugin:
                     "SELECT case_id, record FROM attempts WHERE record IS NOT NULL"):
                 files = json.loads(record)["files"].values()
                 (fixture_files if case_id in ids else kept).update(files)
+            # Recorded requests' inputs and late results' files, likewise.
+            for case_id, event, body in self._db.execute("SELECT case_id, event, body FROM attempt_events"):
+                body = json.loads(body)
+                files = {"requested": body.get("inputs"), "resolved": body.get("files")}.get(event) or {}
+                (fixture_files if case_id in ids else kept).update(files.values())
             for (manifest,) in self._db.execute("SELECT manifest FROM trees"):
                 kept.update(json.loads(manifest).values())
             purged = sum(
@@ -858,6 +1173,11 @@ def _reuse(request: dict) -> list[dict]:
     tier = request.get("tier", "full")
     return [{"tier_requested": tier, "tier_run": "full",
              "decision": "no reuse: every attempt ran" if tier == "full" else REUSE_UNAVAILABLE}]
+
+
+def attempt_lease(executor, timeout_s: int = ATTEMPT_TIMEOUT_S) -> timedelta:
+    """How long a claim lasts: the request's timeout plus the executor's runner allowance."""
+    return timedelta(seconds=timeout_s + getattr(executor, "runner_allowance_s", DEFAULT_RUNNER_ALLOWANCE_S))
 
 
 def _run_key(operation_id, case_id, repeat) -> str:

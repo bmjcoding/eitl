@@ -98,10 +98,11 @@ def test_golden_membership_cannot_be_written_through_the_plugin(plugin):
     public = {n for n in dir(RefundsPlugin) if not n.startswith("_")}
     extras = public - set(OPERATIONS)
     # materialise_revision writes expected values (signed revisions), never membership;
-    # export_tree writes inert git objects, never a ref.
+    # export_tree writes inert git objects, never a ref; recover_attempts reads
+    # attempt receipts back, never membership.
     assert extras == {"run_pending", "model_calls", "conformance_load_fixtures",
                       "conformance_remove_fixtures", "materialise_revision", "profile",
-                      "close", "export_tree", "import_tree"}
+                      "close", "export_tree", "import_tree", "recover_attempts"}
     golden = plugin.get_golden(plugin.describe()["source_ref"])
     assert len(golden["cases"]) == 50 and golden["version"] == 0
     assert "message" not in json.dumps(golden)
@@ -207,17 +208,19 @@ def test_a_failed_write_after_an_attempt_ran_never_runs_it_twice(make_plugin):
     plugin = make_plugin(executor=executor)
     _, first, second = _two_queued_runs(plugin)
     original = RefundsPlugin._put_blob
-    calls = {"n": 0}
+    calls = {"failed": False}
 
     def full_once(self, data):
-        calls["n"] += 1
-        if calls["n"] == 1:
+        # The first write after the attempt ran (its request was recorded before).
+        if executor.completed == 1 and not calls["failed"]:
+            calls["failed"] = True
             raise OSError(errno.ENOSPC, "No space left on device")
         return original(self, data)
 
     with patch.object(RefundsPlugin, "_put_blob", full_once):
         plugin.run_pending()
 
+    assert calls["failed"]
     # The process ran, so a lost result is unknown: never rerun, never counted.
     (lost,) = plugin.get_operation(first)["attempts"]
     assert (lost["status"], lost["counts_for_approval"]) == ("unknown", False)

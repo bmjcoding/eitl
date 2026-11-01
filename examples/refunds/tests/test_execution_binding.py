@@ -11,7 +11,7 @@ from eitl.execution import LocalExecutor
 from eitl.plugin import PluginRefused
 from refunds.plugin import RefundsPlugin
 
-from conftest import IDENTITIES, TARGET
+from conftest import IDENTITIES, LOCAL, TARGET
 
 
 @pytest.fixture
@@ -23,6 +23,7 @@ def target_copy(tmp_path):
 
 def make(target, store, **kwargs):
     kwargs.setdefault("executor", LocalExecutor())
+    kwargs.setdefault("execution", LOCAL)
     return RefundsPlugin(target, store, identities=IDENTITIES, **kwargs)
 
 

@@ -109,3 +109,14 @@ def test_the_stub_declares_it_does_not_isolate_runs_from_each_other():
     assert executor.describe()["per_run_isolation"] is False
     record, _ = executor.run(request("pass"))
     assert record.per_run_isolation is False and record.sandbox_id.startswith("local:")
+
+
+def test_the_local_executor_refuses_an_allowlist_it_cannot_enforce():
+    """A subprocess has the host account's whole network: an allowlist would be a
+    promise nothing keeps, so the request is refused before anything runs."""
+    executor = LocalExecutor()
+    for egress in ({"allow": ("api.example.com:443",)}, {"allow_private": ("ledger.internal:8443",)}):
+        with pytest.raises(ExecutionError, match="no network policy"):
+            executor.run(request("open('ran', 'w')", **egress))
+        assert not executor.launched("run-1")
+    assert LocalExecutor().describe()["network_policy"] == "unrestricted"
