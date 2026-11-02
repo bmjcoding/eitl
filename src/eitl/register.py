@@ -16,12 +16,14 @@ subject, checks the request against them, and writes, with no other writer in
 between. A refused command writes nothing.
 """
 
+import functools
+import inspect
 import json
 import re
 import sqlite3
 from collections.abc import Callable, Mapping
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 from . import golden as golden_module
@@ -43,7 +45,18 @@ from .evidence import (
 from .evidence import record as make_record
 from .gates import FULL_RUN, EvidenceGate
 from .git import MAIN, branch, pull
-from .identity import EXPERTS, Identity, IdentityAdapter, UnknownIdentity
+from .identity import (
+    AUDIT,
+    DEVELOPMENT_SIGNING,
+    EXPERTS,
+    Identity,
+    IdentityAdapter,
+    SigningPolicy,
+    UnknownIdentity,
+    audit_json,
+    roles_from,
+    signing_intent,
+)
 from .ids import new_id, timestamp, utc_now
 from .plugin import PROTOCOL_VERSION, PluginRefused
 from .schema import Profile, normalise, readiness_errors, shape_errors, subject_manifest
@@ -127,6 +140,7 @@ _KEYS = {
     "versions": [("ruling_id", "version")],
     "transitions": [("seq",)],
     "signatures": [("seq",), ("id",), ("request_id",)],
+    "signing_uses": [("attestation",)],
     "releases": [("id",)],
     "records": [("seq",), ("id",)],
     "decisions": [("seq",), ("request_id",)],
@@ -145,6 +159,9 @@ _COMMAND_KINDS = ("revision", "golden_change", "invariant_proposal", "conformanc
 _RECORD_KINDS = ", ".join(f"'{k}'" for k in (*EVIDENCE_KINDS, *_COMMAND_KINDS))
 DECISION_KINDS = ("revision_signature", "adjudication", "tripwire_clearance", "golden_founding",
                   "golden_change", "invariant_decision", "release_review", "field_verdict")
+# A grade from the host review tool; every other decision is a signature, which
+# needs an identity that may sign (a fresh step-up, with sign-in).
+UNSIGNED_DECISIONS = ("field_verdict",)
 _MANIFEST = "(SELECT body FROM records WHERE id = NEW.ref AND kind = 'revision_manifest')"
 # Who may add which kind of turn to a session. Triage and confirmation are the
 # expert's decisions, made only through their own commands.
@@ -204,7 +221,7 @@ _SCHEMA = (
          request_id TEXT NOT NULL UNIQUE, ruling_id TEXT NOT NULL REFERENCES rulings (id),
          subject_id TEXT NOT NULL, epoch INTEGER NOT NULL, signer TEXT NOT NULL,
          roles TEXT NOT NULL, capacity TEXT NOT NULL, decision TEXT NOT NULL,
-         reason TEXT NOT NULL, at TEXT NOT NULL)""",
+         reason TEXT NOT NULL, at TEXT NOT NULL, authentication TEXT)""",
     """CREATE TABLE releases (
          id TEXT PRIMARY KEY, profile TEXT NOT NULL, period TEXT NOT NULL,
          document TEXT NOT NULL, at TEXT NOT NULL) WITHOUT ROWID""",
@@ -219,7 +236,7 @@ _SCHEMA = (
          seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL UNIQUE,
          kind TEXT NOT NULL CHECK (kind IN ({", ".join(f"'{k}'" for k in DECISION_KINDS)})),
          ref TEXT NOT NULL, person TEXT NOT NULL, capacity TEXT NOT NULL,
-         decision TEXT NOT NULL, reason TEXT NOT NULL, at TEXT NOT NULL)""",
+         decision TEXT NOT NULL, reason TEXT NOT NULL, at TEXT NOT NULL, authentication TEXT)""",
     # Sessions: one case, one field, one expert, and its turns in order. The base
     # is the candidate base the session was opened on; turn 1 is the start trace.
     """CREATE TABLE sessions (
@@ -239,6 +256,9 @@ _SCHEMA = (
          matching_rules TEXT NOT NULL, candidate_routes TEXT NOT NULL,
          PRIMARY KEY (profile, version, verdict, cause),
          FOREIGN KEY (profile, version) REFERENCES profiles (name, version)) WITHOUT ROWID""",
+    # Each sign-in attestation signs once: its id, the moment it was used.
+    """CREATE TABLE signing_uses (
+         attestation TEXT PRIMARY KEY, at TEXT NOT NULL) WITHOUT ROWID""",
     *ledger_module.SCHEMA,
     "CREATE INDEX transitions_by_ruling ON transitions (ruling_id, seq)",
     "CREATE INDEX signatures_by_ruling ON signatures (ruling_id, seq)",
@@ -445,6 +465,32 @@ def _check_routing(db) -> None:
         raise Refused("corrupt_register", "the triage routes aren't what the profiles' routing gives")
 
 
+def _same_profile(attested, resolved) -> bool:
+    """An attestation names its profile ({name, version}: that version exactly) or,
+    from a policy that binds only the profile, its name."""
+    if isinstance(attested, Mapping):
+        return dict(attested) == dict(resolved)
+    return attested == resolved["name"]
+
+
+def _signs(method):
+    """A command that signs. What it signs, its name and every argument but the
+    actor and request id, is the intent its sign-in attestation must name."""
+    parameters = inspect.signature(method)
+
+    @functools.wraps(method)
+    def command(self, *args, **kwargs):
+        bound = parameters.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        arguments = {k: v for k, v in bound.arguments.items() if k not in ("self", "actor", "request_id")}
+        outer, self._intent = self._intent, signing_intent(method.__name__, arguments)
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._intent = outer
+    return command
+
+
 def _run(run) -> str:
     """A run of the target, as the host review tool names it."""
     if not isinstance(run, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", run):
@@ -544,6 +590,7 @@ class Signature:
     decision: str
     reason: str
     at: str
+    authentication: dict | None = None  # iss, sub, auth_time, acr, amr: how the signer signed in
 
 
 @dataclass(frozen=True)
@@ -618,12 +665,16 @@ class Register:
         clock: Callable[[], datetime] = utc_now,
         shipping=None,
         plugins: Mapping[str, Callable] | None = None,
+        signing: SigningPolicy | None = None,
     ):
         self.lifecycle = lifecycle or lifecycle_module.load()
         self._identities = identities
         self._gates = gates
         self._shipping = shipping  # the source-control boundary (eitl.release.GitShipping)
         self._plugins = dict(plugins or {})  # profile -> plugin factory, for sessions
+        # None: every signature needs a sign-in attestation; DEVELOPMENT_SIGNING: none do.
+        self._signing_policy = signing
+        self._intent = None  # what the signing command running now signs
         self._clock = clock
         self._db = _connect(path, self.lifecycle)
         self.ledger = ledger_module.Ledger(self._db, clock)
@@ -710,10 +761,11 @@ class Register:
             )
         )
         signatures = tuple(
-            Signature(r[0], r[1], r[2], r[3], r[4], tuple(json.loads(r[5])), *r[6:])
+            Signature(r[0], r[1], r[2], r[3], r[4], tuple(json.loads(r[5])), *r[6:10],
+                      json.loads(r[10]) if r[10] else None)
             for r in self._db.execute(
                 "SELECT id, request_id, subject_id, epoch, signer, roles, capacity, decision, "
-                "reason, at FROM signatures WHERE ruling_id = ? ORDER BY seq",
+                "reason, at, authentication FROM signatures WHERE ruling_id = ? ORDER BY seq",
                 (ruling_id,),
             )
         )
@@ -737,8 +789,36 @@ class Register:
             found = [self._read(i) for i in ids]
         return [r for r in found if state is None or r.state == state]
 
+    @property
+    def signing_policy(self):
+        """None (attestations required), a policy object, or DEVELOPMENT_SIGNING."""
+        return self._signing_policy
+
+    def profile_names(self) -> list[str]:
+        return [n for (n,) in self._db.execute("SELECT DISTINCT name FROM profiles ORDER BY name")]
+
+    def latest_profile_document(self, name: str) -> dict | None:
+        row = self._db.execute("SELECT document FROM profiles WHERE name = ? ORDER BY version DESC LIMIT 1",
+                               (name,)).fetchone()
+        return json.loads(row[0]) if row else None
+
     def lead_queue(self, profile: str) -> list[Ruling]:
         return self.rulings(profile, "disputed")
+
+    def gate_result(self, ruling_id: str, gate: str):
+        """What a gate decides on the current subject now: a read, for the people
+        deciding (the commands evaluate it again when they act)."""
+        with self._snapshot():
+            ruling = self._read(ruling_id)
+            return self._gates.evaluate(gate, self._manifest(ruling), self)
+
+    def decisions_on(self, ref: str) -> list[dict]:
+        """The decisions recorded on one reference, signatures included, in order."""
+        return [{"kind": k, "person": p, "capacity": c, "decision": d, "reason": r, "at": at,
+                 "authentication": json.loads(a) if a else None}
+                for k, p, c, d, r, at, a in self._db.execute(
+                    "SELECT kind, person, capacity, decision, reason, at, authentication FROM decisions "
+                    "WHERE ref = ? ORDER BY seq", (ref,))]
 
     # -- authoring ---------------------------------------------------------
 
@@ -774,19 +854,22 @@ class Register:
     def edit(self, ruling_id: str, content: dict, *, actor: str) -> Ruling:
         """The author changes their ruling. A changed subject returns it to draft."""
         with self._tx():
-            ruling = self.get(ruling_id)
-            who = self._resolve(actor, ruling.profile["name"])
-            if who.person != ruling.author or not who.has(*EXPERTS):
-                raise Refused("role", "only the current author edits; validators revise")
-            content = self._checked(content)
-            if canonical_json(content) == canonical_json(ruling.content):
-                return ruling
-            # The ruling returns to draft first; a new version only ever starts in draft.
-            if ruling.state != "draft":
-                self._move(ruling, "draft", "subject_changed", who, "subject changed")
-            self._put_version(ruling_id, ruling.version + 1, ruling.author, ruling.profile, content)
+            self._edit(self.get(ruling_id), content, actor)
         return self.get(ruling_id)
 
+    def _edit(self, ruling, content, actor):
+        who = self._resolve(actor, ruling.profile)
+        if who.person != ruling.author or not who.has(*EXPERTS):
+            raise Refused("role", "only the current author edits; validators revise")
+        content = self._checked(content)
+        if canonical_json(content) == canonical_json(ruling.content):
+            return
+        # The ruling returns to draft first; a new version only ever starts in draft.
+        if ruling.state != "draft":
+            self._move(ruling, "draft", "subject_changed", who, "subject changed")
+        self._put_version(ruling.id, ruling.version + 1, ruling.author, ruling.profile, content)
+
+    @_signs
     def revise(
         self, ruling_id: str, content: dict, *, subject_id: str, actor: str, request_id: str
     ) -> Ruling:
@@ -813,6 +896,7 @@ class Register:
 
     # -- signing -----------------------------------------------------------
 
+    @_signs
     def sign(
         self,
         ruling_id: str,
@@ -1012,6 +1096,11 @@ class Register:
             self._db.execute("ROLLBACK TO release_base")
             self._db.execute("RELEASE release_base")
 
+    def open_release(self, profile: str) -> ReleaseCandidate | None:
+        """The candidate built and not yet merged, if there is one."""
+        with self._snapshot():
+            return self._open(profile)
+
     def _open(self, profile: str) -> ReleaseCandidate | None:
         for (period,) in self._db.execute("SELECT DISTINCT period FROM releases WHERE profile = ? "
                                           "AND period <> 'main'", (profile,)).fetchall():
@@ -1117,6 +1206,7 @@ class Register:
                     {"id": i["id"], "kind": i["kind"], "subject_id": i["subject_id"]} for i in rc.items],
                 "release_run_id": run["id"], "value_report_id": report["id"]}
 
+    @_signs
     def review_release(self, profile: str, period: str, *, manifest_id: str, actor: str,
                        request_id: str) -> None:
         """The expert lead's final release review, on the manifest they saw."""
@@ -1451,6 +1541,7 @@ class Register:
 
     # -- golden governance -------------------------------------------------
 
+    @_signs
     def sign_founding(self, membership_id: str, *, actor: str, request_id: str) -> dict:
         """One of the founding signatures. Three distinct people, one of them the
         expert lead, adopt one membership, once per profile (EITL-24)."""
@@ -1486,6 +1577,7 @@ class Register:
         return {"signers": sorted(people), "adopted": len(people) >= golden_module.FOUNDING_QUORUM
                 and any(c == "lead" for _, c in rows)}
 
+    @_signs
     def propose_golden_change(self, membership_id: str, *, op: str, case_id: str, strata: dict | None,
                               actor: str, request_id: str) -> str:
         """An expert proposes adding, retiring or re-stamping one case, from a
@@ -1514,6 +1606,7 @@ class Register:
             self._decide("golden_change", rec["id"], who, "proposer", "approve", "", request_id)
             return rec["id"]
 
+    @_signs
     def sign_golden_change(self, change_id: str, *, actor: str, request_id: str) -> dict:
         """A different expert validates a proposed membership change (EITL-25)."""
         with self._tx():
@@ -1631,6 +1724,7 @@ class Register:
                 out.append({**proposal, "decision": row[0] if row else None})
         return out
 
+    @_signs
     def decide_invariant(self, proposal_id: str, decision: str, *, actor: str, reason: str,
                          request_id: str) -> None:
         """The expert lead accepts or declines a pending invariant proposal."""
@@ -1638,7 +1732,7 @@ class Register:
             proposal = self.record(proposal_id, "invariant_proposal")
             if proposal is None:
                 raise Refused("unknown_record", proposal_id)
-            who = self._resolve(actor, proposal["profile"]["name"])
+            who = self._resolve(actor, proposal["profile"])
             if not who.has("expert_lead"):
                 raise Refused("role", "the expert lead owns invariants")
             self._need_reason(reason)
@@ -1983,11 +2077,16 @@ class Register:
             return self.ledger.command(request_id, "draft_ruling", {
                 "session": session_id, "scope": scope, "actor": actor, "supersedes": supersedes}, change)
 
-    def review_conflicts(self, ruling_id: str, *, actor: str) -> Ruling:
-        """The author records the register's current conflict review in the draft."""
-        ruling = self.get(ruling_id)
-        return self.edit(ruling_id, ruling.content | {
-            "conflict_review": self._conflict_review(ruling_id, ruling.content)}, actor=actor)
+    def review_conflicts(self, ruling_id: str, *, subject_id: str, actor: str) -> Ruling:
+        """The author records the register's current conflict review in the draft
+        they saw (`subject_id`), in one transaction with the check."""
+        with self._tx():
+            ruling = self.get(ruling_id)
+            if subject_id != ruling.subject_id:
+                raise StaleSubject("the subject changed since it was viewed; review it again")
+            self._edit(ruling, ruling.content | {
+                "conflict_review": self._conflict_review(ruling_id, ruling.content)}, actor)
+        return self.get(ruling_id)
 
     def _conflict_review(self, ruling_id: str | None, content: dict) -> dict:
         """Against every approved ruling of the profile but this one, validated and
@@ -2109,6 +2208,7 @@ class Register:
         return self.ledger.command(request_id, "record_evidence", [r["id"] for r in records],
                                    lambda: (self.ledger.put_records(records), [r["id"] for r in records])[1])
 
+    @_signs
     def adjudicate(self, reviewer_record_id: str, case_id: str, label: str, *,
                    actor: str, reason: str, request_id: str) -> None:
         """An expert settles a cannot-judge label, bound to that exact regression
@@ -2121,13 +2221,14 @@ class Register:
             if found != "cannot_judge":
                 raise Refused("adjudication", f"only cannot_judge is adjudicated, not {found}")
             ruling = self.get(reviewed["ruling_id"])
-            who = self._resolve(actor, ruling.profile["name"])
+            who = self._resolve(actor, ruling.profile)
             if not who.has(*EXPERTS):
                 raise Refused("role", "only experts adjudicate")
             self._need_reason(reason)
             self._decide("adjudication", f"{reviewer_record_id}#{case_id}", who,
                          "expert", label, reason, request_id)
 
+    @_signs
     def sign_revision(self, manifest_id: str, *, capacity: str, actor: str, request_id: str) -> set:
         """Author, then a different validator, each sign one proposed revision manifest.
 
@@ -2148,7 +2249,7 @@ class Register:
                 raise Refused("not_this_comparison", "the manifest must name its ruling's own evaluation, "
                                                      "graded against its checks' base")
             ruling = self.get(manifest["ruling_id"])
-            who = self._resolve(actor, ruling.profile["name"])
+            who = self._resolve(actor, ruling.profile)
             if not who.has(*EXPERTS):
                 raise Refused("role", "only experts sign expected-value changes")
             case = regression["case_id"]
@@ -2196,12 +2297,13 @@ class Register:
             return self.ledger.command(request_id, "record_revision",
                                        [manifest_id, rev_id, content_hash, answer_key_ref], change)
 
+    @_signs
     def clear_tripwire(self, ruling_id: str, *, subject_id: str, actor: str, reason: str,
                        request_id: str) -> None:
         """The expert lead's review of a tripped tripwire, on the subject they saw."""
         with self._tx():
             ruling = self.get(ruling_id)
-            who = self._resolve(actor, ruling.profile["name"])
+            who = self._resolve(actor, ruling.profile)
             if not who.has("expert_lead"):
                 raise Refused("role", "only the expert lead clears a tripwire")
             if subject_id != ruling.subject_id:
@@ -2215,9 +2317,10 @@ class Register:
         if self._db.execute("SELECT 1 FROM decisions WHERE request_id = ?", (request_id,)).fetchone():
             raise Refused("replayed_request", "this request was already used")
         self._db.execute(
-            "INSERT INTO decisions (request_id, kind, ref, person, capacity, decision, reason, at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (request_id, kind, ref, who.person, capacity, decision, reason, self._now()))
+            "INSERT INTO decisions (request_id, kind, ref, person, capacity, decision, reason, at, "
+            "authentication) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (request_id, kind, ref, who.person, capacity, decision, reason, self._now(),
+             None if kind in UNSIGNED_DECISIONS else self._signed_in(who)))
 
     def _revision_signers(self, manifest_id) -> set:
         return {c for (c,) in self._db.execute(
@@ -2280,11 +2383,48 @@ class Register:
     def _now(self) -> str:
         return timestamp(self._clock())
 
-    def _resolve(self, actor: str, profile: str) -> Identity:
+    def _resolve(self, actor: str, profile) -> Identity:
+        """Who `actor` is in a profile: a version (`{name, version}`, the subject's)
+        or a name (its latest version). An adapter reporting groups gets its roles
+        from that version's bindings."""
+        ref = dict(profile) if isinstance(profile, Mapping) else None
         try:
-            return self._identities.resolve(actor, profile)
+            who = self._identities.resolve(actor, ref["name"] if ref else profile)
         except UnknownIdentity:
             raise Refused("identity", "unknown identity") from None
+        if ref is None:
+            row = self._db.execute("SELECT max(version) FROM profiles WHERE name = ?", (profile,)).fetchone()
+            ref = {"name": profile, "version": row[0]}
+        if who.groups is not None:
+            document = self.profile_document(ref["name"], ref["version"]) if ref["version"] else None
+            who = replace(who, roles=roles_from((document or {}).get("access"), who.groups))
+        return replace(who, profile=ref)
+
+    def _signed_in(self, who: Identity) -> str:
+        """The one signing boundary, for signatures and signed decisions alike:
+        the audit record kept with the row. Under the default policy the request's
+        attestation is consumed (once, unexpired), and must be for this session,
+        the intent the running command signs, this profile version, a principal the
+        identity adapter maps to this person, and the profile's required level."""
+        if self._signing_policy is DEVELOPMENT_SIGNING:
+            return audit_json({"policy": DEVELOPMENT_SIGNING.name})
+        refuse = Refused("step_up", "a signature needs a fresh sign-in at the profile's level, for exactly "
+                                    "what is being signed")
+        policy = self._signing_policy
+        found = policy.consume(who.attestation) if policy is not None and who.attestation else None
+        if found is None:
+            raise refuse
+        person_of = getattr(self._identities, "person_of", None)
+        level = ((self.profile_document(who.profile["name"], who.profile["version"]) or {}).get("access")
+                 or {}).get("sign_level") if who.profile and who.profile.get("version") else None
+        if (found["intent"] != self._intent or found["session"] != who.session
+                or not _same_profile(found["profile"], who.profile) or person_of is None
+                or person_of(found["iss"], found["sub"]) != who.person
+                or (level is not None and level not in found["levels"])
+                or self._db.execute("SELECT 1 FROM signing_uses WHERE attestation = ?", (found["id"],)).fetchone()):
+            raise refuse
+        self._db.execute("INSERT INTO signing_uses VALUES (?, ?)", (found["id"], self._now()))
+        return audit_json({k: found[k] for k in AUDIT} | {"level": level})
 
     def _profile(self, ref: dict) -> Profile:
         (document,) = self._db.execute(
@@ -2346,7 +2486,7 @@ class Register:
 
     def _signing(self, ruling_id, subject_id, actor, request_id):
         ruling = self.get(ruling_id)
-        who = self._resolve(actor, ruling.profile["name"])
+        who = self._resolve(actor, ruling.profile)
         if not isinstance(request_id, str) or not request_id:
             raise Refused("request_id", "a request id is required")
         if self._db.execute(
@@ -2360,9 +2500,9 @@ class Register:
     def _sign(self, ruling, who, request_id, capacity, decision, reason):
         self._db.execute(
             "INSERT INTO signatures (id, request_id, ruling_id, subject_id, epoch, signer, roles, "
-            "capacity, decision, reason, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "capacity, decision, reason, at, authentication) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (new_id("sig"), request_id, ruling.id, ruling.subject_id, ruling.epoch, who.person,
-             json.dumps(sorted(who.roles)), capacity, decision, reason, self._now()),
+             json.dumps(sorted(who.roles)), capacity, decision, reason, self._now(), self._signed_in(who)),
         )
 
     def _as_validator(self, ruling, who):

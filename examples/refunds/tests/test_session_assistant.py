@@ -172,7 +172,8 @@ def test_no_tool_can_reach_an_executor_by_construction():
         return {(n.module if isinstance(n, ast.ImportFrom) else a.name) for n in ast.walk(tree)
                 if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
     assert imports(sessions_module) == {"inspect", "dataclasses", "canonical"}
-    assert imports(assistant_module) == {"json", "canonical", "providers", "register", "sessions"}
+    # time: the reply's deadline clock
+    assert imports(assistant_module) == {"json", "time", "canonical", "providers", "register", "sessions"}
     for name, (function, _, fields) in sessions_module.TOOLS.items():
         parameters = list(inspect.signature(function).parameters.values())
         assert parameters[0].annotation is sessions_module.Snapshot, name

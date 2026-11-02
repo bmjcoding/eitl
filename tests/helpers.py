@@ -10,7 +10,7 @@ from eitl.canonical import digest, digest_bytes
 from eitl.conformance import ConformanceReport
 from eitl.evidence import record, value_report
 from eitl.gates import Decision, GateResult
-from eitl.identity import LocalIdentities
+from eitl.identity import DEVELOPMENT_SIGNING, LocalIdentities
 from eitl.plugin import PROTOCOL_VERSION, PluginRefused
 from eitl.register import Register
 from eitl.schema import Profile
@@ -153,7 +153,7 @@ def create(reg, body, *, actor="ana", profile="refunds"):
     """A ruling drafted by hand: the author confirms its statement in a session,
     then writes the content; the register's conflict review goes in last."""
     ruling = reg.create(profile, confirmed(reg, actor, body, profile=profile), actor=actor)
-    return reg.review_conflicts(ruling.id, actor=actor) if body.get("conflict_review") else ruling
+    return reg.review_conflicts(ruling.id, subject_id=reg.get(ruling.id).subject_id, actor=actor) if body.get("conflict_review") else ruling
 
 
 def next_period(reg) -> str:
@@ -211,17 +211,17 @@ def content(statement="Refunds over the regional cap route to manual review.", *
     return base
 
 
-def new_register(path=":memory:", gate=None) -> Register:
-    reg = Register(path, identities=IDENTITIES, gates=gate or SwitchGate(), clock=Clock(),
-                   shipping=FakeShipping(), plugins=PLUGINS)
-    reg.add_profile(PROFILE, passing_report(PROFILE))
+def new_register(path=":memory:", gate=None, profile=PROFILE) -> Register:
+    reg = Register(path, identities=IDENTITIES, signing=DEVELOPMENT_SIGNING, gates=gate or SwitchGate(),
+                   clock=Clock(), shipping=FakeShipping(), plugins=PLUGINS)
+    reg.add_profile(profile, passing_report(profile))
     reg.add_profile(OTHER, passing_report(OTHER))
     return reg
 
 
 def sign(reg, ruling_id, actor, capacity, decision, reason=""):
     if (capacity, decision) == ("author", "approve") and reg.get(ruling_id).state == "draft":
-        reg.review_conflicts(ruling_id, actor=actor)  # the author proposes with the current review
+        reg.review_conflicts(ruling_id, subject_id=reg.get(ruling_id).subject_id, actor=actor)  # the author proposes with the current review
     return reg.sign(
         ruling_id,
         subject_id=reg.get(ruling_id).subject_id,

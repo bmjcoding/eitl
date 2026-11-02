@@ -11,6 +11,7 @@ import pytest
 from eitl.canonical import digest
 from eitl.effects import EffectFailed
 from eitl.git import MAIN, Repo, branch, pull
+from eitl.identity import DEVELOPMENT_SIGNING
 from eitl.ledger import LedgerRefused
 from eitl.register import Refused
 from eitl.release import GitRef, move, settle
@@ -65,7 +66,7 @@ class Lossy(GitRef):
 def world(tmp_path):
     from eitl.register import Register
     repo = Repo.init(tmp_path / "target.git")
-    reg = Register(tmp_path / "register.sqlite3", identities=IDENTITIES, gates=SwitchGate(), clock=Clock(),
+    reg = Register(tmp_path / "register.sqlite3", identities=IDENTITIES, signing=DEVELOPMENT_SIGNING, gates=SwitchGate(), clock=Clock(),
                    shipping=RepoShipping(repo), plugins=PLUGINS)
     reg.add_profile(PROFILE, passing_report(PROFILE))
     reg.add_profile(OTHER, passing_report(OTHER))
@@ -119,7 +120,7 @@ def test_absence_never_proves_a_move_did_not_happen(world, tmp_path):
 
     def sender():
         from eitl.register import Register
-        mine = Register(tmp_path / "register.sqlite3", identities=IDENTITIES, gates=SwitchGate(),
+        mine = Register(tmp_path / "register.sqlite3", identities=IDENTITIES, signing=DEVELOPMENT_SIGNING, gates=SwitchGate(),
                         shipping=reg._shipping)
         try:
             move(mine, Paused(repo, mine.ledger), "refunds", BRANCH)
@@ -190,7 +191,7 @@ def _paused_sender(db, repo_path, main, reached, go):
     repo = Repo(repo_path)
     shipping = RepoShipping.__new__(RepoShipping)
     shipping.repo, shipping.main = repo, main
-    reg = Register(db, identities=IDENTITIES, gates=SwitchGate(), shipping=shipping)
+    reg = Register(db, identities=IDENTITIES, signing=DEVELOPMENT_SIGNING, gates=SwitchGate(), shipping=shipping)
 
     class Paused(GitRef):
         def perform(self, key, request, register):

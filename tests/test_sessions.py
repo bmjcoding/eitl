@@ -9,6 +9,7 @@ import sqlite3
 import pytest
 
 from eitl.canonical import canonical_json, digest, digest_bytes
+from eitl.identity import DEVELOPMENT_SIGNING
 from eitl.register import Refused
 from eitl.schema import subject_manifest
 from eitl.sessions import triage
@@ -385,7 +386,7 @@ def test_eitl_09_a_validated_but_unshipped_contradicting_ruling_surfaces(reg):
     with pytest.raises(Refused, match="conflict_review"):
         reg.sign(ruling.id, subject_id=reg.get(ruling.id).subject_id, capacity="author", decision="approve",
                  actor="ana", request_id=rid())
-    reg.review_conflicts(ruling.id, actor="ana")
+    reg.review_conflicts(ruling.id, subject_id=reg.get(ruling.id).subject_id, actor="ana")
     assert reg.get(ruling.id).content["conflict_review"] == review
 
 
@@ -403,7 +404,7 @@ def test_eitl_09_a_ruling_approved_after_the_review_makes_it_stale_before_propos
     with pytest.raises(Refused, match="conflict_review"):
         reg.sign(mine, subject_id=reg.get(mine).subject_id, capacity="author", decision="approve",
                  actor="ana", request_id=rid())
-    findings = reg.review_conflicts(mine, actor="ana").content["conflict_review"]["findings"]
+    findings = reg.review_conflicts(mine, subject_id=reg.get(mine).subject_id, actor="ana").content["conflict_review"]["findings"]
     assert len(findings) == 1 and findings[0].startswith(later)
     sign(reg, mine, "ana", "author", "approve")
     assert reg.get(mine).state == "proposed"  # diagnosis, not a gate: findings don't block
@@ -664,7 +665,7 @@ def test_routing_rows_written_before_registration_are_never_trusted(tmp_path, ro
     from eitl.register import Register
     from helpers import IDENTITIES, SwitchGate
     with pytest.raises(Refused, match="triage routes"):  # and so does every open, before anything else
-        Register(path, identities=IDENTITIES, gates=SwitchGate())
+        Register(path, identities=IDENTITIES, signing=DEVELOPMENT_SIGNING, gates=SwitchGate())
 
 
 def test_a_poisoned_route_backs_no_yes_and_no_ruling(tmp_path):

@@ -10,10 +10,14 @@ dependencies = []
 dev = ["pytest", "hypothesis"]
 # Durable execution (eitl.durable). Optional: the core never imports it.
 temporal = ["temporalio==1.34.0"]
+# The web service and its sign-in (eitl.web). Optional: the core never imports it.
+web = ["uvicorn==0.54.0", "cryptography==50.0.2"]
 
 [tool.uv]
 # No build step: the library and the example target are imported from source.
 package = false
+# The web tests are fast and run in the default tier, so the default environment has the web group.
+default-groups = ["dev", "web"]
 # Supply-chain cooling-off: ignore releases younger than this date.
 exclude-newer = "2026-10-17T00:00:00Z"
 

@@ -1,0 +1,8 @@
+body { font-family: system-ui, sans-serif; margin: 0 auto; max-width: 70rem; padding: 0 1rem; line-height: 1.4; }
+header { display: flex; gap: .5rem; align-items: center; padding: .5rem 0; border-bottom: 1px solid #ccc; }
+header form { margin: 0; }
+pre { background: #f6f6f6; padding: .5rem; overflow-x: auto; white-space: pre-wrap; }
+table { border-collapse: collapse; }
+th, td { border-bottom: 1px solid #ddd; padding: .25rem .5rem; text-align: left; vertical-align: top; }
+form { margin: .5rem 0; display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+section { border-left: 3px solid #ddd; padding-left: .5rem; margin: .5rem 0; }

@@ -27,6 +27,7 @@ class Profile:
     invariants: tuple[str, ...] = ()  # named tests every check must pass
     evaluation: dict | None = None  # the evaluation policy (eitl.evidence.Policy)
     triage: dict | None = None  # sessions: fields, verdict and cause vocabulary, routing
+    access: dict | None = None  # sign-in: role -> group names, and the level a signature needs
 
     def __post_init__(self):
         if not re.fullmatch(_SLUG, self.name):
@@ -35,6 +36,8 @@ class Profile:
             raise ValueError("profile version must be a positive integer")
         if self.triage is not None and (errors := triage_errors(self.triage)):
             raise ValueError("triage: " + "; ".join(errors))
+        if self.access is not None and (errors := access_errors(self.access)):
+            raise ValueError("access: " + "; ".join(errors))
 
     @property
     def ref(self) -> dict:
@@ -52,6 +55,8 @@ class Profile:
             doc["evaluation"] = self.evaluation
         if self.triage is not None:
             doc["triage"] = self.triage
+        if self.access is not None:
+            doc["access"] = self.access
         return doc
 
     @classmethod
@@ -64,6 +69,7 @@ class Profile:
             tuple(doc.get("invariants", ())),
             doc.get("evaluation"),
             doc.get("triage"),
+            doc.get("access"),
         )
 
     def allows_path(self, path: str) -> bool:
@@ -75,6 +81,24 @@ class Profile:
             ):
                 return True
         return False
+
+
+def access_errors(access) -> list[str]:
+    """The profile's access section: which group names grant each role, and the
+    EITL sign-in level (a slug, translated per identity provider by the service)
+    every signature in the profile needs."""
+    from .identity import ROLES
+    if not isinstance(access, dict) or "roles" not in access or not set(access) <= {"roles", "sign_level"}:
+        return ["access has roles and optionally sign_level"]
+    roles, errors = access["roles"], []
+    if not isinstance(roles, dict) or not roles or not set(roles) <= ROLES:
+        errors.append(f"access roles are some of {', '.join(sorted(ROLES))}")
+    elif not all(isinstance(g, list) and g and all(isinstance(x, str) and x for x in g) for g in roles.values()):
+        errors.append("each role names a list of group names")
+    if "sign_level" in access and not (isinstance(access["sign_level"], str)
+                                       and re.fullmatch(_SLUG, access["sign_level"])):
+        errors.append("sign_level is a slug")
+    return errors
 
 
 def triage_errors(triage) -> list[str]:

@@ -20,6 +20,7 @@ from eitl.evaluation import (
 )
 from eitl.evidence import candidate_repeats, results_by_pair
 from eitl.git import Repo
+from eitl.identity import DEVELOPMENT_SIGNING
 from eitl.ids import timestamp, utc_now
 from eitl.register import Register
 from eitl.release import MAIN, GitRef, GitShipping, branch, move, record_release_run
@@ -50,6 +51,7 @@ class Shop:
         gates = world.register._gates
         world.register.close()
         world.register = self.reg = Register(world.root / "register.sqlite3", identities=IDENTITIES,
+                                             signing=DEVELOPMENT_SIGNING,
                                              gates=gates, shipping=self.shipping,
                                              plugins={"refunds": world.plugin})
         self.git = GitRef(self.repo, self.reg.ledger)
@@ -227,7 +229,7 @@ def paused_sender(db, repo_path, ref, reached, go):
     until `go` (or until it is killed)."""
     from eitl.gates import NoEvidence
     repo = Repo(repo_path)
-    reg = Register(db, identities=IDENTITIES, gates=NoEvidence())
+    reg = Register(db, identities=IDENTITIES, signing=DEVELOPMENT_SIGNING, gates=NoEvidence())
 
     class Paused(GitRef):
         def perform(self, key, request, register):

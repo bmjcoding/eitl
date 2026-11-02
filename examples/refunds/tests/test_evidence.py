@@ -33,6 +33,7 @@ from eitl.evidence import (
 )
 from eitl.execution import LocalExecutor
 from eitl.gates import GATES, Decision, GateResult
+from eitl.identity import DEVELOPMENT_SIGNING
 from eitl.ids import timestamp, utc_now
 from eitl.plugin import PluginRefused
 from eitl.register import Refused, Register
@@ -64,7 +65,7 @@ def rid():
 
 def sign(reg, ruling_id, actor, capacity, decision="approve", reason=""):
     if (capacity, decision) == ("author", "approve") and reg.get(ruling_id).state == "draft":
-        reg.review_conflicts(ruling_id, actor=actor)  # the author proposes with the current review
+        reg.review_conflicts(ruling_id, subject_id=reg.get(ruling_id).subject_id, actor=actor)  # the author proposes with the current review
     return reg.sign(ruling_id, subject_id=reg.get(ruling_id).subject_id, capacity=capacity,
                     decision=decision, actor=actor, request_id=rid(), reason=reason)
 
@@ -494,7 +495,7 @@ def test_a_cached_tier_request_runs_full_and_records_why(world):
 def test_expired_or_tampered_evidence_is_undecided(world):
     reg = world.register
     ruling_id, evaluation = evaluated(world, RULING_RULES)
-    later = Register(world.root / "register.sqlite3", identities=IDENTITIES, gates=EvidenceGate(),
+    later = Register(world.root / "register.sqlite3", identities=IDENTITIES, signing=DEVELOPMENT_SIGNING, gates=EvidenceGate(),
                      clock=lambda: utc_now() + timedelta(days=31))
     result = EvidenceGate().evaluate("validate", later.subject(ruling_id).manifest, later)
     assert "the evidence has expired" in result.reasons

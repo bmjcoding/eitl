@@ -42,6 +42,16 @@ def test_a_reply_runs_at_most_max_calls_tool_calls_however_many_are_asked_for(re
     assert "reached its limit" in added[-1]["body"]["text"]
 
 
+def test_a_reply_stops_at_its_deadline(reg):
+    session = opened(reg)
+    ticks = iter(range(0, 1000, 25))  # every look at the clock is 25 s later
+    model = Asks([{"name": "get_case_view", "input": {}}])
+    added = Assistant(model, "m", max_steps=8, deadline=60, clock=lambda: next(ticks)).reply(
+        reg, session, actor="ana")
+    assert len(model.requests) == 2  # asked at 25 s and 50 s; at 75 s it stops
+    assert added[-1]["body"]["text"].startswith("(I stopped: this reply reached its limit")
+
+
 def test_a_reply_stops_at_its_byte_budget(reg, monkeypatch):
     monkeypatch.setattr(assistant_module, "MAX_REPLY_BYTES", 400)
     session = opened(reg)
