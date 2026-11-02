@@ -14,7 +14,7 @@ from eitl.git import MAIN, Repo, branch, pull
 from eitl.ledger import LedgerRefused
 from eitl.register import Refused
 from eitl.release import GitRef, move, settle
-from helpers import BASE, MEMBERSHIP, IDENTITIES, Clock, SwitchGate, drive, passing_report, PROFILE, OTHER
+from helpers import BASE, MEMBERSHIP, IDENTITIES, PLUGINS, Clock, SwitchGate, drive, passing_report, PROFILE, OTHER
 
 PERIOD = "2026-W01"
 BRANCH = branch("refunds", PERIOD)
@@ -66,7 +66,7 @@ def world(tmp_path):
     from eitl.register import Register
     repo = Repo.init(tmp_path / "target.git")
     reg = Register(tmp_path / "register.sqlite3", identities=IDENTITIES, gates=SwitchGate(), clock=Clock(),
-                   shipping=RepoShipping(repo))
+                   shipping=RepoShipping(repo), plugins=PLUGINS)
     reg.add_profile(PROFILE, passing_report(PROFILE))
     reg.add_profile(OTHER, passing_report(OTHER))
     rulings = [drive(reg, "validated"), drive(reg, "validated", body="other")]

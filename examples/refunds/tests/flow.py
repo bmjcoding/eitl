@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from eitl import conformance, golden
-from eitl.canonical import digest, digest_bytes
+from eitl.canonical import digest_bytes
 from eitl.effects import effect_key, perform
 from eitl.evaluation import (
     PluginCheck,
@@ -37,6 +37,7 @@ from eitl.execution import ExecutionConfig, LocalExecutor
 from eitl.identity import LocalIdentities
 from eitl.ids import timestamp, utc_now
 from eitl.register import Register
+from eitl.sessions import ruling_patches
 from refunds.harness import RefundsHarness
 from refunds.plugin import GRADER_VERSION, RefundsPlugin
 
@@ -150,7 +151,8 @@ def make_world(root: Path, *, stale=(), seed=None, gate=None, members=GOLDEN, ad
     adopted by three people including the lead, unless `adopted` is false."""
     target = small_target(root, stale=stale, members=members, old_stamps=old_stamps, min_cases=min_cases,
                           tripwire_pct=tripwire_pct)
-    register = Register(root / "register.sqlite3", identities=IDENTITIES, gates=gate or EvidenceGate())
+    register = Register(root / "register.sqlite3", identities=IDENTITIES, gates=gate or EvidenceGate(),
+                        plugins={"refunds": lambda: world.plugin()})
     world = World(root, target, register, seed)
     with closing(world.plugin()) as plugin:
         register.add_profile(plugin.profile(), conformance_report(target))
@@ -160,29 +162,33 @@ def make_world(root: Path, *, stale=(), seed=None, gate=None, members=GOLDEN, ad
     return world
 
 
-def ruling_patches(patches):
-    return [{"kind": p["kind"], "path": p["path"],
-             "digest": digest({k: p[k] for k in ("path", "base_digest", "content")})} for p in patches]
+def confirm(world: World, *, author="ana", statement=STATEMENT, triggering=TRIGGERING) -> str:
+    """The author's session on the triggering case: triage, the ruling restated
+    and the author's yes. Returns the session."""
+    reg = world.register
+    session = reg.open_session("refunds", triggering, "decision", run="run-1", actor=author,
+                               request_id=str(uuid.uuid4()))
+    reg.classify(session, "expert_correct", "policy_interpretation", actor=author, request_id=str(uuid.uuid4()))
+    said = reg.turn(session, "assistant", "restatement", {"text": "So:", "statement": statement},
+                    actor=author, request_id=str(uuid.uuid4()))
+    reg.confirm(session, restatement=said["n"], actor=author, request_id=str(uuid.uuid4()))
+    return session
 
 
 def create_ruling(world: World, patches, *, author="ana", statement=STATEMENT,
                   scope=None, triggering=TRIGGERING) -> str:
-    content = {
-        "statement": statement,
-        "scope": scope or {"region": ["US"], "product": ["hardware"]},
-        "triggering_case": triggering,
-        "triage": {"verdict": "expert_correct", "cause": "policy_interpretation",
-                   "matching_rules": ["route-1"], "resolved_route": "ruling:rules"},
-        "confirmation_turn": "turn_1",
-        "patches": ruling_patches(patches),
-        "expected_value_revisions": [],
-        "conflict_review": {"base_commit": world.base, "rulings_checked": [],
-                            "artifacts_checked": ["rules/refunds.toml"], "findings": []},
-        "dry_runs": [],
-        "evidence": None,
-        "supersedes": None,
-    }
-    return world.register.create("refunds", content, actor=author).id
+    """A ruling from its author's confirmed session, its patches written by hand
+    (against whatever base the test evaluates it on), then the register's
+    conflict review."""
+    reg = world.register
+    session = confirm(world, author=author, statement=statement, triggering=triggering)
+    yes = reg.session(session, actor=author)["confirmation"]
+    ruling = reg.create("refunds", {
+        "statement": yes["body"]["statement"], "scope": scope or {"region": ["US"], "product": ["hardware"]},
+        "triggering_case": triggering, "triage": yes["body"]["triage"], "confirmation_turn": yes["id"],
+        "patches": ruling_patches(patches), "expected_value_revisions": [], "conflict_review": None,
+        "dry_runs": [], "evidence": None, "supersedes": None}, actor=author)
+    return reg.review_conflicts(ruling.id, actor=author).id
 
 
 def evaluate(world: World, ruling_id: str, patches, *, workflow_id: str, repeats=None,

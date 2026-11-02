@@ -50,7 +50,8 @@ class Shop:
         gates = world.register._gates
         world.register.close()
         world.register = self.reg = Register(world.root / "register.sqlite3", identities=IDENTITIES,
-                                             gates=gates, shipping=self.shipping)
+                                             gates=gates, shipping=self.shipping,
+                                             plugins={"refunds": world.plugin})
         self.git = GitRef(self.repo, self.reg.ledger)
         self.coordinator = LocalCoordinator(world.root / "coordinator.sqlite3", drain_timeout=drain_timeout)
         self.coordinator.install("refunds", self.repo.ref(MAIN), world.base)

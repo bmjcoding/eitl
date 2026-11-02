@@ -41,3 +41,49 @@ scope = "case"
 acceptance = "equal to the approved expected reason code"
 repeats = 3
 min_cases = 1
+
+# Triage: the fields a session works, the vocabulary it classifies a disputed
+# field with, and the routing from a classification to the artifact it calls for.
+# Every matching rule is evaluated; identical routes coalesce, and different ones
+# wait for the expert to clarify. A rule without causes matches any cause.
+[triage]
+fields = ["decision", "reason_code"]
+verdicts = ["expert_correct", "target_correct", "stale_key", "input_missing", "both_defensible"]
+causes = ["calculation", "policy_interpretation", "input_extraction", "other"]
+
+[[triage.routing]]
+id = "policy"
+verdicts = ["expert_correct"]
+causes = ["calculation", "policy_interpretation"]
+artifact = "ruling"
+patch_kinds = ["rules", "prompt"]
+
+# A misread request may be the classification prompt's fault or intake's: both
+# rules match, so the expert says which.
+[[triage.routing]]
+id = "classification"
+verdicts = ["expert_correct"]
+causes = ["input_extraction"]
+artifact = "ruling"
+patch_kinds = ["prompt"]
+
+[[triage.routing]]
+id = "extraction-intake"
+verdicts = ["expert_correct"]
+causes = ["input_extraction"]
+artifact = "engineering_ticket"
+
+[[triage.routing]]
+id = "missing-input"
+verdicts = ["input_missing"]
+artifact = "engineering_ticket"
+
+[[triage.routing]]
+id = "answer-key"
+verdicts = ["target_correct", "stale_key"]
+artifact = "answer_key_correction"
+
+[[triage.routing]]
+id = "tolerance"
+verdicts = ["both_defensible"]
+artifact = "tolerance"

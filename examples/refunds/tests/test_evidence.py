@@ -63,6 +63,8 @@ def rid():
 
 
 def sign(reg, ruling_id, actor, capacity, decision="approve", reason=""):
+    if (capacity, decision) == ("author", "approve") and reg.get(ruling_id).state == "draft":
+        reg.review_conflicts(ruling_id, actor=actor)  # the author proposes with the current review
     return reg.sign(ruling_id, subject_id=reg.get(ruling_id).subject_id, capacity=capacity,
                     decision=decision, actor=actor, request_id=rid(), reason=reason)
 

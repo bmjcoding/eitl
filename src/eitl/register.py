@@ -19,16 +19,17 @@ between. A refused command writes nothing.
 import json
 import re
 import sqlite3
-from collections.abc import Callable
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 
 from . import golden as golden_module
 from . import ledger as ledger_module
 from . import lifecycle as lifecycle_module
+from . import sessions as sessions_module
 from .canonical import canonical_json, digest, digest_bytes
-from .effects import OUTSIDE_TEMPORAL
+from .effects import OUTSIDE_TEMPORAL, issue_grant
 from .evidence import (
     LABELS,
     REGRESSION,
@@ -44,8 +45,9 @@ from .gates import FULL_RUN, EvidenceGate
 from .git import MAIN, branch, pull
 from .identity import EXPERTS, Identity, IdentityAdapter, UnknownIdentity
 from .ids import new_id, timestamp, utc_now
-from .plugin import PROTOCOL_VERSION
+from .plugin import PROTOCOL_VERSION, PluginRefused
 from .schema import Profile, normalise, readiness_errors, shape_errors, subject_manifest
+from .sessions import APPROVED
 
 # Which transitions each command may produce. Every edge here must be in
 # lifecycle.yaml, and every edge in lifecycle.yaml must be produced by some
@@ -128,6 +130,9 @@ _KEYS = {
     "releases": [("id",)],
     "records": [("seq",), ("id",)],
     "decisions": [("seq",), ("request_id",)],
+    "sessions": [("id",)],
+    "turns": [("session_id", "n")],
+    "triage_routes": [("profile", "version", "verdict", "cause")],
     **ledger_module.KEYS,
 }
 # Evidence records a workflow may attach. Expected-value revisions are recorded
@@ -139,8 +144,29 @@ EVIDENCE_KINDS = ("check", "operation", "grading", "baseline", "candidate", "eva
 _COMMAND_KINDS = ("revision", "golden_change", "invariant_proposal", "conformance", "staleness_queue")
 _RECORD_KINDS = ", ".join(f"'{k}'" for k in (*EVIDENCE_KINDS, *_COMMAND_KINDS))
 DECISION_KINDS = ("revision_signature", "adjudication", "tripwire_clearance", "golden_founding",
-                  "golden_change", "invariant_decision", "release_review")
+                  "golden_change", "invariant_decision", "release_review", "field_verdict")
 _MANIFEST = "(SELECT body FROM records WHERE id = NEW.ref AND kind = 'revision_manifest')"
+# Who may add which kind of turn to a session. Triage and confirmation are the
+# expert's decisions, made only through their own commands.
+TURNS = (("platform", "start"), ("expert", "message"), ("assistant", "message"), ("tool", "tool"),
+         ("expert", "triage"), ("assistant", "restatement"), ("expert", "confirmation"),
+         ("expert", "draft"), ("assistant", "draft"),
+         ("platform", "superseded"),  # a triage or restatement took back a yes and the drafts after it
+         ("platform", "context"))  # what a model request left out, or why it wasn't made
+FIELD_VERDICTS = ("right", "wrong")  # the expert's grade of a field in the host review tool
+MAX_TURN_BYTES = 256 * 1024
+# This session's latest triage, and whether it resolved to a ruling.
+_TRIAGE = ("(SELECT body FROM turns WHERE session_id = NEW.session_id AND kind = 'triage' "
+           "ORDER BY n DESC LIMIT 1)")
+_ROUTE = f"json_extract({_TRIAGE}, '$.triage.resolved_route')"
+_RULING_ROUTE = f"COALESCE({_ROUTE}, '') LIKE 'ruling:%'"
+_LAST = ("(SELECT max(n) FROM turns WHERE session_id = NEW.session_id AND kind = '{}')")
+
+
+def _kinds_outside(patches: str, route: str) -> str:
+    """SQL: a patch in the JSON array `patches` whose kind the route doesn't allow."""
+    return (f"EXISTS (SELECT 1 FROM json_each({patches}) p WHERE instr(',' || substr({route}, 8) || ',', "
+            "',' || json_extract(p.value, '$.kind') || ',') = 0)")
 
 _SCHEMA = (
     # Tables keyed by text or several columns are WITHOUT ROWID: a hidden rowid
@@ -194,6 +220,25 @@ _SCHEMA = (
          kind TEXT NOT NULL CHECK (kind IN ({", ".join(f"'{k}'" for k in DECISION_KINDS)})),
          ref TEXT NOT NULL, person TEXT NOT NULL, capacity TEXT NOT NULL,
          decision TEXT NOT NULL, reason TEXT NOT NULL, at TEXT NOT NULL)""",
+    # Sessions: one case, one field, one expert, and its turns in order. The base
+    # is the candidate base the session was opened on; turn 1 is the start trace.
+    """CREATE TABLE sessions (
+         id TEXT PRIMARY KEY, profile TEXT NOT NULL, profile_version INTEGER NOT NULL,
+         case_id TEXT NOT NULL, field TEXT NOT NULL, run TEXT NOT NULL, expert TEXT NOT NULL,
+         base_commit TEXT, base_ref TEXT NOT NULL, at TEXT NOT NULL,
+         FOREIGN KEY (profile, profile_version) REFERENCES profiles (name, version)) WITHOUT ROWID""",
+    """CREATE TABLE turns (
+         session_id TEXT NOT NULL REFERENCES sessions (id), n INTEGER NOT NULL,
+         role TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, at TEXT NOT NULL,
+         PRIMARY KEY (session_id, n)) WITHOUT ROWID""",
+    # What the profile's routing gives each classification, written with the
+    # profile by the one routing function (eitl.sessions.triage); every stored
+    # triage must be one of these, whoever writes it.
+    """CREATE TABLE triage_routes (
+         profile TEXT NOT NULL, version INTEGER NOT NULL, verdict TEXT NOT NULL, cause TEXT NOT NULL,
+         matching_rules TEXT NOT NULL, candidate_routes TEXT NOT NULL,
+         PRIMARY KEY (profile, version, verdict, cause),
+         FOREIGN KEY (profile, version) REFERENCES profiles (name, version)) WITHOUT ROWID""",
     *ledger_module.SCHEMA,
     "CREATE INDEX transitions_by_ruling ON transitions (ruling_id, seq)",
     "CREATE INDEX signatures_by_ruling ON signatures (ruling_id, seq)",
@@ -216,6 +261,80 @@ _SCHEMA = (
                AND json_extract(manifest, '$.ruling.version') = NEW.version
                AND json_extract(manifest, '$.ruling.author') = NEW.author)
         BEGIN SELECT RAISE(ABORT, 'a version starts in draft with its own subject'); END""",
+    # Every version stands on its author's confirmation: a recorded yes, in the
+    # author's own session on the ruling's triggering case, to exactly its
+    # statement and triage. So no patch attaches without one preceding it.
+    # It must still be that session's current yes (the latest triage, restatement or
+    # confirmation there, the same rule as the code), and the ruling carries at
+    # least one patch, every one of a kind its confirmed route allows.
+    f"""CREATE TRIGGER versions_stand_on_a_confirmation BEFORE INSERT ON versions
+        WHEN NOT EXISTS (SELECT 1 FROM turns t JOIN sessions s ON s.id = t.session_id
+          WHERE s.id || '/' || t.n = json_extract(NEW.content, '$.confirmation_turn')
+            AND t.kind = 'confirmation' AND s.expert = NEW.author
+            AND s.profile = (SELECT profile FROM rulings WHERE id = NEW.ruling_id)
+            AND s.case_id = json_extract(NEW.content, '$.triggering_case')
+            AND json_extract(t.body, '$.statement') = json_extract(NEW.content, '$.statement')
+            AND json_extract(t.body, '$.triage') = json_extract(NEW.content, '$.triage')
+            AND NOT EXISTS (SELECT 1 FROM turns x WHERE x.session_id = s.id AND x.n > t.n
+                            AND x.kind IN ('triage', 'restatement', 'confirmation'))
+            AND json_extract(t.body, '$.triage.resolved_route') LIKE 'ruling:%'
+            AND json_array_length(NEW.content, '$.patches') > 0
+            AND NOT {_kinds_outside("NEW.content, '$.patches'", "json_extract(t.body, '$.triage.resolved_route')")})
+        BEGIN SELECT RAISE(ABORT, 'a ruling stands on its author''s current confirmation and its route'); END""",
+    # A stored triage is what the profile's routing gives its classification: its
+    # matching rules and candidate routes, resolved only to its single route, or
+    # by the expert to one of several, right after the same unresolved triage.
+    f"""CREATE TRIGGER triage_turns_follow_the_profile BEFORE INSERT ON turns
+        WHEN NEW.kind = 'triage' AND (
+             (SELECT count(*) FROM json_each(NEW.body)) <> 3
+          OR (SELECT count(*) FROM json_each(NEW.body, '$.triage')) <> 4
+          OR NOT EXISTS (SELECT 1 FROM sessions s JOIN triage_routes r ON r.profile = s.profile
+                 AND r.version = s.profile_version
+               WHERE s.id = NEW.session_id AND json_extract(NEW.body, '$.profile_version') = s.profile_version
+                 AND r.verdict = json_extract(NEW.body, '$.triage.verdict')
+                 AND r.cause = json_extract(NEW.body, '$.triage.cause')
+                 AND r.matching_rules = json_extract(NEW.body, '$.triage.matching_rules')
+                 AND r.candidate_routes = json_extract(NEW.body, '$.candidate_routes')
+                 AND CASE
+                   WHEN json_extract(NEW.body, '$.triage.resolved_route') IS NULL
+                     THEN json_array_length(r.candidate_routes) <> 1
+                   WHEN json_array_length(r.candidate_routes) = 1
+                     THEN json_extract(NEW.body, '$.triage.resolved_route') = json_extract(r.candidate_routes, '$[0]')
+                   ELSE json_extract(NEW.body, '$.triage.resolved_route')
+                          IN (SELECT value FROM json_each(r.candidate_routes))
+                     AND {_ROUTE} IS NULL
+                     AND json_extract({_TRIAGE}, '$.triage.verdict') = r.verdict
+                     AND json_extract({_TRIAGE}, '$.triage.cause') = r.cause END))
+        BEGIN SELECT RAISE(ABORT, 'a triage is what the profile''s routing gives its classification'); END""",
+    # A classification the profile's vocabulary has.
+    """CREATE TRIGGER triage_routes_follow_the_vocabulary BEFORE INSERT ON triage_routes
+        WHEN NOT EXISTS (SELECT 1 FROM profiles p WHERE p.name = NEW.profile AND p.version = NEW.version
+          AND EXISTS (SELECT 1 FROM json_each(p.document, '$.triage.verdicts') WHERE value = NEW.verdict)
+          AND EXISTS (SELECT 1 FROM json_each(p.document, '$.triage.causes') WHERE value = NEW.cause))
+        BEGIN SELECT RAISE(ABORT, 'a route for a classification outside the vocabulary'); END""",
+    # Turns come in order, from whoever may add that kind. A restatement needs a
+    # triage resolved to a ruling; a confirmation is a yes to the latest
+    # restatement, made after the triage in force (triage < restatement <
+    # confirmation); a draft patch comes only after that yes, before anything
+    # changes it, and only of the confirmed route's patch kinds.
+    f"""CREATE TRIGGER turns_follow_the_session BEFORE INSERT ON turns
+        WHEN NOT EXISTS (SELECT 1 FROM sessions WHERE id = NEW.session_id)
+          OR NEW.n IS NOT COALESCE((SELECT max(n) FROM turns WHERE session_id = NEW.session_id), 0) + 1
+          OR (NEW.n = 1) IS NOT (NEW.kind = 'start')
+          OR (NEW.role, NEW.kind) NOT IN (VALUES {", ".join(f"('{r}', '{k}')" for r, k in TURNS)})
+          OR (NEW.kind IN ('restatement', 'draft', 'confirmation') AND NOT {_RULING_ROUTE})
+          OR (NEW.kind = 'confirmation' AND (
+                json_extract(NEW.body, '$.triage') IS NOT json_extract({_TRIAGE}, '$.triage')
+             OR json_extract(NEW.body, '$.restatement') IS NOT {_LAST.format("restatement")}
+             OR json_extract(NEW.body, '$.restatement') < {_LAST.format("triage")}
+             OR json_extract(NEW.body, '$.statement') IS NOT (SELECT json_extract(body, '$.statement')
+                  FROM turns WHERE session_id = NEW.session_id AND kind = 'restatement'
+                  AND n = json_extract(NEW.body, '$.restatement'))))
+          OR (NEW.kind = 'draft' AND (
+                (SELECT kind FROM turns WHERE session_id = NEW.session_id
+                   AND kind IN ('triage', 'restatement', 'confirmation') ORDER BY n DESC LIMIT 1) IS NOT 'confirmation'
+             OR {_kinds_outside("NEW.body, '$.patches'", _ROUTE)}))
+        BEGIN SELECT RAISE(ABORT, 'turns follow the session: triage, restatement, confirmation, then code'); END""",
     # A transition is an edge in lifecycle.yaml, made by a known command, from
     # the ruling's current state, on its current subject.
     f"""CREATE TRIGGER transitions_follow_lifecycle BEFORE INSERT ON transitions
@@ -302,6 +421,37 @@ _SCHEMA = (
 _PERIOD = re.compile(r"\d{4}-W(0[1-9]|[1-4]\d|5[0-3])")
 
 
+def _routing(db) -> list[tuple]:
+    """Every triage route the registered profiles' routing gives, computed from the
+    profile documents by the one routing function."""
+    rows = []
+    for name, version, document in db.execute("SELECT name, version, document FROM profiles"):
+        vocabulary = json.loads(document).get("triage") or {"verdicts": [], "causes": []}
+        for verdict in vocabulary["verdicts"]:
+            for cause in vocabulary["causes"]:
+                routed = sessions_module.triage(vocabulary, verdict, cause)
+                rows.append((name, version, verdict, cause,
+                             canonical_json(routed["triage"]["matching_rules"]).decode(),
+                             canonical_json(routed["candidate_routes"]).decode()))
+    return sorted(rows)
+
+
+def _check_routing(db) -> None:
+    """The stored routes are exactly the derived ones: none missing, none extra,
+    none different. No row is trusted on its own."""
+    stored = sorted(db.execute("SELECT profile, version, verdict, cause, matching_rules, candidate_routes "
+                               "FROM triage_routes"))
+    if stored != _routing(db):
+        raise Refused("corrupt_register", "the triage routes aren't what the profiles' routing gives")
+
+
+def _run(run) -> str:
+    """A run of the target, as the host review tool names it."""
+    if not isinstance(run, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", run):
+        raise Refused("run", "a session and a verdict name the run they grade")
+    return run
+
+
 def _oracle(lifecycle):
     edges = sorted((a, b, guard) for (a, b), guard in lifecycle.edges.items())
     commands = sorted(
@@ -342,6 +492,7 @@ def _connect(path, lifecycle, *, check_same_thread: bool = True) -> sqlite3.Conn
                 "this register was created with a different lifecycle.yaml")
         if sorted(db.execute("SELECT * FROM command_edges")) != commands:
             raise Refused("corrupt_register", "the register's command edges were altered")
+        _check_routing(db)
     except BaseException:
         db.execute("ROLLBACK")
         db.close()
@@ -362,14 +513,6 @@ class Refused(Exception):
     def __init__(self, code: str, message: str):
         super().__init__(f"{code}: {message}")
         self.code = code
-
-
-class _Discard(Exception):
-    """Rolls back a walk made only to see where it ends."""
-
-    def __init__(self, head):
-        super().__init__("discarded")
-        self.head = head
 
 
 class StaleSubject(Refused):
@@ -474,11 +617,13 @@ class Register:
         lifecycle: lifecycle_module.Lifecycle | None = None,
         clock: Callable[[], datetime] = utc_now,
         shipping=None,
+        plugins: Mapping[str, Callable] | None = None,
     ):
         self.lifecycle = lifecycle or lifecycle_module.load()
         self._identities = identities
         self._gates = gates
         self._shipping = shipping  # the source-control boundary (eitl.release.GitShipping)
+        self._plugins = dict(plugins or {})  # profile -> plugin factory, for sessions
         self._clock = clock
         self._db = _connect(path, self.lifecycle)
         self.ledger = ledger_module.Ledger(self._db, clock)
@@ -534,6 +679,9 @@ class Register:
                     "INSERT INTO profiles VALUES (?, ?, ?)",
                     (profile.name, profile.version, document),
                 )
+                self._db.executemany("INSERT INTO triage_routes VALUES (?, ?, ?, ?, ?, ?)",
+                                     [r for r in _routing(self._db) if r[:2] == (profile.name, profile.version)])
+            _check_routing(self._db)  # whether just written or already there
 
     # -- reads -------------------------------------------------------------
 
@@ -595,25 +743,33 @@ class Register:
     # -- authoring ---------------------------------------------------------
 
     def create(self, profile: str, content: dict, *, actor: str) -> Ruling:
+        """An expert drafts a ruling, by hand or from a session (draft_ruling). Either
+        way it stands on their recorded confirmation (see _put_version)."""
         with self._tx():
-            row = self._db.execute(
-                "SELECT document FROM profiles WHERE name = ? ORDER BY version DESC LIMIT 1",
-                (profile,),
-            ).fetchone()
-            if not row:
-                raise Refused("unknown_profile", profile)
-            prof = Profile.from_document(json.loads(row[0]))
-            who = self._resolve(actor, prof.name)
-            if not who.has(*EXPERTS):
-                raise Refused("role", "only experts author rulings")
-            content = self._checked(content)
-            ruling_id = new_id("rul")
-            self._db.execute(
-                "INSERT INTO rulings VALUES (?, ?, ?, ?, ?)",
-                (ruling_id, prof.name, prof.version, who.person, self._now()),
-            )
-            self._put_version(ruling_id, 1, who.person, prof.ref, content)
+            ruling_id = self._create(profile, content, actor)
         return self.get(ruling_id)
+
+    def _create(self, profile: str, content: dict, actor: str) -> str:
+        prof = self._latest_profile(profile)
+        who = self._resolve(actor, prof.name)
+        if not who.has(*EXPERTS):
+            raise Refused("role", "only experts author rulings")
+        content = self._checked(content)
+        ruling_id = new_id("rul")
+        self._db.execute(
+            "INSERT INTO rulings VALUES (?, ?, ?, ?, ?)",
+            (ruling_id, prof.name, prof.version, who.person, self._now()),
+        )
+        self._put_version(ruling_id, 1, who.person, prof.ref, content)
+        return ruling_id
+
+    def _latest_profile(self, profile: str) -> Profile:
+        row = self._db.execute(
+            "SELECT document FROM profiles WHERE name = ? ORDER BY version DESC LIMIT 1", (profile,)
+        ).fetchone()
+        if not row:
+            raise Refused("unknown_profile", "no such profile")
+        return Profile.from_document(json.loads(row[0]))
 
     def edit(self, ruling_id: str, content: dict, *, actor: str) -> Ruling:
         """The author changes their ruling. A changed subject returns it to draft."""
@@ -682,6 +838,9 @@ class Register:
                 prof = self._profile(ruling.profile)
                 if errors := readiness_errors(ruling.content, prof):
                     raise Refused("schema", "; ".join(errors))
+                if ruling.content["conflict_review"] != self._conflict_review(ruling.id, ruling.content):
+                    raise Refused("conflict_review", "the conflict review isn't the register's current one: "
+                                                     "review conflicts again before proposing")
                 self._gate("propose", ruling)
                 self._sign(ruling, who, request_id, capacity, decision, reason)
                 self._move(ruling, "proposed", "propose", who, "author approved")
@@ -835,18 +994,23 @@ class Register:
 
     def release_base(self, profile: str) -> dict:
         """The tree a new dry run starts from: main, the open candidate if there is
-        one, and everything that would stack on them at the next cutoff. Derived by
-        the build's own walk, which is then discarded."""
+        one, and everything that would stack on them at the next cutoff."""
+        with self._tx():
+            return self._release_base(profile)
+
+    def _release_base(self, profile: str) -> dict:
+        """Derived by the build's own walk, rolled back to a savepoint."""
+        self._db.execute("SAVEPOINT release_base")
         try:
-            with self._tx():
-                rc = self._open(profile)
-                start = rc.head if rc else self._observe(profile)
-                items, _ = self._stack(profile, Identity("platform", frozenset({"platform"})), start)
-                head = items[-1] if items else start
-                raise _Discard({"commit": head["commit"], "ref": head["ref"],
-                                "membership": self._membership(head)["membership"]})
-        except _Discard as preview:
-            return preview.head
+            rc = self._open(profile)
+            start = rc.head if rc else self._observe(profile)
+            items, _ = self._stack(profile, Identity("platform", frozenset({"platform"})), start)
+            head = items[-1] if items else start
+            return {"commit": head["commit"], "ref": head["ref"],
+                    "membership": self._membership(head)["membership"]}
+        finally:
+            self._db.execute("ROLLBACK TO release_base")
+            self._db.execute("RELEASE release_base")
 
     def _open(self, profile: str) -> ReleaseCandidate | None:
         for (period,) in self._db.execute("SELECT DISTINCT period FROM releases WHERE profile = ? "
@@ -1480,6 +1644,395 @@ class Register:
             self._need_reason(reason)
             self._decide("invariant_decision", proposal_id, who, "lead", decision, reason, request_id)
 
+    # -- sessions ------------------------------------------------------------
+    # A session is anchored to one case, one field and one expert. Everything it
+    # starts from is derived here, through the profile's plugin, never supplied:
+    # the redacted view, the expert's own verdicts and the approved rulings whose
+    # scope covers the case (the start trace, turn 1), and the candidate base.
+    # Its turns are insert-only; the expert's decisions (messages, triage, the
+    # route, the confirmation, the ruling) are commands with receipts. Sessions
+    # aren't workflows: there is no long-lived workspace, only the base and the
+    # stored draft, from which every request rebuilds it.
+
+    @contextmanager
+    def _plugin(self, profile: str):
+        if profile not in self._plugins:
+            raise Refused("no_plugin", "no plugin is configured for this profile")
+        with closing(self._plugins[profile]()) as plugin:
+            yield plugin
+
+    def _vocabulary(self, ref: dict) -> dict:
+        triage = self._profile(ref).triage
+        if triage is None:
+            raise Refused("no_triage", "the profile declares no triage vocabulary")
+        return triage
+
+    def record_verdict(self, profile: str, case_id: str, field: str, verdict: str, *, run: str, actor: str,
+                       request_id: str) -> None:
+        """The expert's grade of one field of a case in one run of the target,
+        right or wrong, as the host review tool reports it."""
+        with self._tx():
+            prof = self._latest_profile(profile)
+            who = self._resolve(actor, prof.name)
+            if not who.has(*EXPERTS):
+                raise Refused("role", "experts grade cases")
+            if verdict not in FIELD_VERDICTS or field not in self._vocabulary(prof.ref)["fields"]:
+                raise Refused("verdict", f"a verdict is one of {FIELD_VERDICTS} on a field the profile grades")
+            self._case_view(prof.name, case_id, actor)
+            self._decide("field_verdict", canonical_json({"profile": prof.name, "case_id": case_id,
+                                                          "run": _run(run), "field": field}).decode(),
+                         who, "expert", verdict, "", request_id)
+
+    def _case_view(self, profile: str, case_id, actor: str) -> dict:
+        if not isinstance(case_id, str) or not case_id:
+            raise Refused("no_case", "a session is anchored to a case")
+        with self._plugin(profile) as plugin:
+            try:
+                view = plugin.get_case(case_id, actor=actor)
+            except PluginRefused as refused:
+                raise Refused("case", f"the profile's plugin refused the case: {refused.code}") from None
+        if not isinstance(view, dict) or view.get("case_id") != case_id or not isinstance(view.get("view"), dict):
+            raise Refused("case", "the plugin returned another case")
+        return view
+
+    def open_session(self, profile: str, case_id: str, field: str, *, run: str, actor: str,
+                     request_id: str) -> str:
+        """Open a session on one field of one case in one run, for the expert asking.
+        Refused with no case, a case the profile's plugin doesn't hold, a redacted
+        view that doesn't show every scope dimension the profile declares, or a
+        person who isn't an expert in the profile. Another expert opens their own."""
+        def change():
+            prof = self._latest_profile(profile)
+            who = self._resolve(actor, prof.name)
+            if not who.has(*EXPERTS):
+                raise Refused("role", "only an expert in the profile opens a session")
+            if field not in self._vocabulary(prof.ref)["fields"]:
+                raise Refused("field", "a session works one field the profile grades")
+            view = self._case_view(prof.name, case_id, actor)
+            if missing := [d for d in prof.scope_dimensions if d not in view["view"]]:
+                raise Refused("view", f"the redacted view doesn't show {', '.join(missing)}: rulings in "
+                                      "scope can't be told")
+            base = self._session_base(prof.name)
+            session_id = new_id("ses")
+            self._db.execute("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (
+                session_id, prof.name, prof.version, case_id, field, _run(run), who.person, base["commit"],
+                base["ref"], self._now()))
+            self._add_turn(session_id, "platform", "start", {
+                "view": view, "verdicts": self._verdicts(prof.name, case_id, run, who.person),
+                "rulings": self._rulings_covering(prof.name, view["view"])})
+            return session_id
+        with self._tx():
+            return self.ledger.command(request_id, "open_session", {
+                "profile": profile, "case_id": case_id, "field": field, "run": run, "actor": actor}, change)
+
+    def _session_base(self, profile: str) -> dict:
+        """Target main plus the release candidate and the validated changes that
+        would stack on it. With no source control configured, the plugin's own
+        source tree."""
+        if self._shipping is not None:
+            return {k: v for k, v in self._release_base(profile).items() if k != "membership"}
+        with self._plugin(profile) as plugin:
+            return {"commit": None, "ref": plugin.describe()["source_ref"]}
+
+    def _verdicts(self, profile: str, case_id: str, run: str, person: str) -> list[dict]:
+        """This expert's verdicts on this case in this run, and nothing else."""
+        return [{"field": json.loads(ref)["field"], "verdict": verdict, "at": at}
+                for ref, verdict, at in self._db.execute(
+                    "SELECT ref, decision, at FROM decisions WHERE kind = 'field_verdict' AND person = ? "
+                    "AND json_extract(ref, '$.profile') = ? AND json_extract(ref, '$.case_id') = ? "
+                    "AND json_extract(ref, '$.run') = ? ORDER BY seq", (person, profile, case_id, run))]
+
+    def _approved(self, profile: str) -> list[Ruling]:
+        return [r for r in self.rulings(profile) if r.state in APPROVED]
+
+    def _rulings_covering(self, profile: str, view: dict) -> list[dict]:
+        return [{"id": r.id, "state": r.state, "statement": r.content["statement"], "scope": r.content["scope"]}
+                for r in self._approved(profile) if sessions_module.covers(r.content.get("scope", {}), view)]
+
+    def session(self, session_id: str, *, actor: str) -> dict:
+        """A session as stored: anchor, base, the transcript and the stored draft.
+        Experts in the profile may read it (a validator reads the author's)."""
+        with self._snapshot():
+            found = self._session(session_id)
+            if not self._resolve(actor, found["profile"]).has(*EXPERTS):
+                raise Refused("role", "experts in the profile read sessions")
+            return found
+
+    def _session(self, session_id: str) -> dict:
+        row = self._db.execute("SELECT profile, profile_version, case_id, field, expert, base_commit, base_ref, "
+                               "run FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if row is None:
+            raise Refused("unknown_session", "no such session")
+        turns = [{"id": f"{session_id}/{n}", "n": n, "role": role, "kind": kind, "body": json.loads(body), "at": at}
+                 for n, role, kind, body, at in self._db.execute(
+                     "SELECT n, role, kind, body, at FROM turns WHERE session_id = ? ORDER BY n", (session_id,))]
+        # The current confirmation is a yes nothing has changed since (no later triage
+        # or restatement); the stored patch is the latest draft after it. A new
+        # triage or restatement supersedes both, so an old draft never carries over.
+        decided = [t for t in turns if t["kind"] in ("triage", "restatement", "confirmation")]
+        current = decided[-1] if decided and decided[-1]["kind"] == "confirmation" else None
+        drafts = [t["body"]["patches"] for t in turns if current and t["kind"] == "draft" and t["n"] > current["n"]]
+        return {"id": session_id, "profile": row[0], "profile_version": row[1], "case_id": row[2],
+                "field": row[3], "run": row[7], "expert": row[4], "base": {"commit": row[5], "ref": row[6]},
+                "turns": turns, "confirmation": current, "patches": drafts[-1] if drafts else []}
+
+    def _own_session(self, session_id: str, actor: str) -> tuple[dict, Identity]:
+        """One expert per session: only the expert who opened it acts in it."""
+        found = self._session(session_id)
+        who = self._resolve(actor, found["profile"])
+        if who.person != found["expert"] or not who.has(*EXPERTS):
+            raise Refused("one_expert", "one expert per session: open your own session on this case")
+        return found, who
+
+    @staticmethod
+    def _latest(found: dict, kind: str) -> dict | None:
+        return next((t for t in reversed(found["turns"]) if t["kind"] == kind), None)
+
+    def _add_turn(self, session_id: str, role: str, kind: str, body: dict) -> dict:
+        n = 1 + (self._db.execute("SELECT max(n) FROM turns WHERE session_id = ?", (session_id,)).fetchone()[0]
+                 or 0)
+        at = self._now()
+        self._db.execute("INSERT INTO turns VALUES (?, ?, ?, ?, ?, ?)",
+                         (session_id, n, role, kind, canonical_json(body).decode(), at))
+        return {"id": f"{session_id}/{n}", "n": n, "role": role, "kind": kind, "body": body, "at": at}
+
+    def _superseding(self, found: dict, turn: dict) -> dict:
+        """A new triage or restatement takes back the current yes and every draft
+        after it. Nothing is deleted: a turn names them (recoverable from the
+        transcript by id), and the command's result reports it."""
+        confirmation = found["confirmation"]
+        if confirmation is None:
+            return turn
+        taken = {"by": turn["id"], "confirmation": confirmation["id"],
+                 "drafts": [t["id"] for t in found["turns"] if t["kind"] == "draft" and t["n"] > confirmation["n"]]}
+        self._add_turn(found["id"], "platform", "superseded", taken)
+        return {**turn, "superseded": taken}
+
+    def _require_routed(self, found: dict, triage: dict) -> None:
+        """The triage is what the session profile's routing gives its words: the
+        shared policy, checked again wherever a yes or a ruling relies on it."""
+        vocabulary = self._vocabulary({"name": found["profile"], "version": found["profile_version"]})
+        try:
+            routed = sessions_module.triage(vocabulary, triage["verdict"], triage["cause"])
+        except (KeyError, TypeError, ValueError):
+            routed = None
+        candidates = routed["candidate_routes"] if routed else []
+        if not routed or triage["matching_rules"] != routed["triage"]["matching_rules"] or (
+                triage["resolved_route"] != candidates[0] if len(candidates) == 1
+                else triage["resolved_route"] not in candidates):
+            raise Refused("triage", "the triage isn't what the profile's routing gives its classification")
+
+    def workspace(self, session_id: str, *, actor: str) -> sessions_module.Snapshot:
+        """What the session assistant may see for one request, rebuilt from the base
+        and the stored draft: the start's redacted view, the approved rulings that
+        cover the case now, the behaviour-defining artifacts at the base."""
+        with self._snapshot():
+            found, _ = self._own_session(session_id, actor)
+            start = found["turns"][0]["body"]
+            rulings = self._rulings_covering(found["profile"], start["view"]["view"])
+        return sessions_module.Snapshot(start["view"], rulings, self._artifacts(found, actor), found["patches"])
+
+    def _artifacts(self, found: dict, actor: str) -> dict:
+        with self._plugin(found["profile"]) as plugin:
+            return plugin.get_artifacts(found["base"]["ref"], actor=actor)
+
+    def say(self, session_id: str, text: str, *, actor: str, request_id: str) -> dict:
+        """The expert says something in their session."""
+        return self.turn(session_id, "expert", "message", {"text": text}, actor=actor, request_id=request_id)
+
+    def turn(self, session_id: str, role: str, kind: str, body: dict, *, actor: str, request_id: str) -> dict:
+        """Add a message, a tool call, a restatement or a draft patch to the actor's
+        session; the assistant's turns are added on its expert's behalf. A
+        restatement or a draft needs a triage resolved to a ruling, and a draft's
+        patches must be of the route's kinds, inside the profile's allowlist,
+        against the base. Triage and confirmation have their own commands."""
+        def change():
+            found, _ = self._own_session(session_id, actor)
+            if (role, kind) not in TURNS:
+                raise Refused("turn", f"no {kind} turn from the {role} here")
+            if len(canonical_json(body)) > MAX_TURN_BYTES:
+                raise Refused("too_large", f"a turn holds at most {MAX_TURN_BYTES} bytes")
+            checked = self._turn_body(found, kind, body, actor)
+            if kind != "restatement":
+                return self._add_turn(session_id, role, kind, checked)
+            latest, triage = self._latest(found, "restatement"), self._latest(found, "triage")
+            if latest and latest["body"]["statement"] == checked["statement"] and latest["n"] > triage["n"]:
+                # The same ruling restated again: said, but nothing is taken back.
+                return {**self._add_turn(session_id, role, "message", {"text": checked["text"]}),
+                        "same_as": latest["id"]}
+            return self._superseding(found, self._add_turn(session_id, role, kind, checked))
+        with self._tx():
+            return self.ledger.command(request_id, "turn", {"session": session_id, "role": role, "kind": kind,
+                                                            "body": body, "actor": actor}, change)
+
+    def _turn_body(self, found: dict, kind: str, body, actor: str) -> dict:
+        text = lambda v: isinstance(v, str) and v.strip() != ""  # noqa: E731
+        if kind == "message" and isinstance(body, dict) and set(body) == {"text"} and text(body["text"]):
+            return body
+        if kind == "tool" and isinstance(body, dict) and set(body) == {"call", "output"}:
+            return body
+        if kind == "context" and isinstance(body, dict) and body and set(body) <= {
+                "omitted", "stopped", "needed", "budget"}:
+            return body
+        route = (self._latest(found, "triage") or {"body": {"triage": {}}})["body"]["triage"].get("resolved_route")
+        if kind in ("restatement", "draft") and not sessions_module.patch_kinds(route):
+            raise Refused("triage_first", "triage comes first: resolve it to a ruling before proposing or patching")
+        if kind == "draft" and found["confirmation"] is None:
+            raise Refused("confirm_first", "confirmation before code: the expert says yes to the restated "
+                                           "ruling before any patch is drafted")
+        if kind == "restatement" and isinstance(body, dict) and set(body) == {"text", "statement"}:
+            if not (statement := sessions_module.statement(body["statement"])) or not text(body["text"]):
+                raise Refused("statement", "a ruling is restated as one line ending in a full stop, question "
+                                           f"or exclamation mark, at most {sessions_module.MAX_STATEMENT} characters")
+            return {"text": body["text"], "statement": statement}
+        if kind == "draft" and isinstance(body, dict) and set(body) == {"patches"} and isinstance(
+                body["patches"], list):
+            artifacts = self._artifacts(found, actor)
+            prof = self._profile({"name": found["profile"], "version": found["profile_version"]})
+            for patch in body["patches"]:
+                if not (isinstance(patch, dict) and set(patch) == {"kind", "path", "base_digest", "content"}
+                        and patch["path"] in artifacts and prof.allows_path(patch["path"])
+                        and patch["kind"] == artifacts[patch["path"]]["kind"]
+                        and patch["base_digest"] == artifacts[patch["path"]]["digest"]
+                        and isinstance(patch["content"], str)
+                        and len(patch["content"].encode()) <= sessions_module.MAX_PATCH_BYTES):
+                    raise Refused("draft", "a draft patches an allowlisted file against the session's base")
+                if patch["kind"] not in sessions_module.patch_kinds(route):
+                    raise Refused("draft", f"the resolved route {route} doesn't patch {patch['kind']}")
+            if len({p["path"] for p in body["patches"]}) != len(body["patches"]):
+                raise Refused("draft", "one patch per file")
+            return body
+        raise Refused("turn", f"a malformed {kind} turn")
+
+    def classify(self, session_id: str, verdict: str, cause: str, *, actor: str, request_id: str) -> dict:
+        """The expert's triage of the session's field, in the profile's vocabulary.
+        Every routing rule is evaluated: one distinct route resolves; none or
+        several is clarification_required, and nothing is created until the
+        expert reclassifies or picks one of the candidate routes."""
+        def change():
+            found, _ = self._own_session(session_id, actor)
+            vocabulary = self._vocabulary({"name": found["profile"], "version": found["profile_version"]})
+            try:
+                result = sessions_module.triage(vocabulary, verdict, cause)
+            except ValueError as exc:
+                raise Refused("vocabulary", str(exc)) from None
+            body = {"profile_version": found["profile_version"], **result}
+            latest = self._latest(found, "triage")
+            if latest and latest["body"] == body and result["triage"]["resolved_route"]:
+                return latest  # the same classification again: nothing changes
+            return self._superseding(found, self._add_turn(session_id, "expert", "triage", body))
+        with self._tx():
+            return self.ledger.command(request_id, "classify", {"session": session_id, "verdict": verdict,
+                                                                "cause": cause, "actor": actor}, change)
+
+    def resolve_route(self, session_id: str, route: str, *, actor: str, request_id: str) -> dict:
+        """The expert picks one of the candidate routes of a triage that matched
+        rules routing to different artifacts. Rule order never picks one."""
+        def change():
+            found, _ = self._own_session(session_id, actor)
+            latest = self._latest(found, "triage")
+            if latest is None or latest["body"]["triage"]["resolved_route"] is not None:
+                raise Refused("not_clarifying", "only a triage that needs clarification takes a route")
+            if route not in latest["body"]["candidate_routes"]:
+                raise Refused("route", "pick one of the candidate routes, or reclassify")
+            body = latest["body"]
+            return self._add_turn(session_id, "expert", "triage",
+                                  {**body, "triage": {**body["triage"], "resolved_route": route}})
+        with self._tx():
+            return self.ledger.command(request_id, "resolve_route",
+                                       {"session": session_id, "route": route, "actor": actor}, change)
+
+    def confirm(self, session_id: str, *, restatement: int, actor: str, request_id: str) -> dict:
+        """The expert's explicit yes to the restated one-sentence ruling they saw
+        (`restatement`, its turn number). It must be the latest restatement, made
+        under the triage in force; the confirmation records both."""
+        def change():
+            found, _ = self._own_session(session_id, actor)
+            latest, triage = self._latest(found, "restatement"), self._latest(found, "triage")
+            if latest is None or latest["n"] != restatement or triage["n"] > latest["n"]:
+                raise Refused("stale_restatement", "confirm the latest restatement, made under the current triage")
+            if found["confirmation"] and found["confirmation"]["body"]["restatement"] == restatement:
+                return found["confirmation"]  # the same yes again: nothing changes
+            self._require_routed(found, triage["body"]["triage"])
+            return self._add_turn(session_id, "expert", "confirmation", {
+                "restatement": latest["n"], "statement": latest["body"]["statement"],
+                "triage": triage["body"]["triage"]})
+        with self._tx():
+            return self.ledger.command(request_id, "confirm", {"session": session_id, "restatement": restatement,
+                                                               "actor": actor}, change)
+
+    def draft_ruling(self, session_id: str, *, scope: dict, actor: str, request_id: str,
+                     supersedes: str | None = None) -> str:
+        """The session's ruling: its confirmed statement and triage, the case, the
+        stored draft's patches, and the register's conflict review. Only after a
+        confirmation that nothing has superseded since."""
+        def change():
+            found, who = self._own_session(session_id, actor)
+            confirmation = found["confirmation"]
+            if confirmation is None:
+                raise Refused("unconfirmed", "the expert confirms the restated ruling before it is drafted")
+            content = {"statement": confirmation["body"]["statement"], "scope": scope,
+                       "triggering_case": found["case_id"], "triage": confirmation["body"]["triage"],
+                       "confirmation_turn": confirmation["id"],
+                       "patches": sessions_module.ruling_patches(found["patches"]),
+                       "expected_value_revisions": [], "conflict_review": None, "dry_runs": [], "evidence": None,
+                       "supersedes": supersedes}
+            content["conflict_review"] = self._conflict_review(None, self._checked(content))
+            return self._create(found["profile"], content, who.person)
+        with self._tx():
+            return self.ledger.command(request_id, "draft_ruling", {
+                "session": session_id, "scope": scope, "actor": actor, "supersedes": supersedes}, change)
+
+    def review_conflicts(self, ruling_id: str, *, actor: str) -> Ruling:
+        """The author records the register's current conflict review in the draft."""
+        ruling = self.get(ruling_id)
+        return self.edit(ruling_id, ruling.content | {
+            "conflict_review": self._conflict_review(ruling_id, ruling.content)}, actor=actor)
+
+    def _conflict_review(self, ruling_id: str | None, content: dict) -> dict:
+        """Against every approved ruling of the profile but this one, validated and
+        not yet shipped included, at the base of the session the ruling's
+        confirmation was given in (its pinned candidate base)."""
+        session_id = content["confirmation_turn"].rsplit("/", 1)[0]
+        found = self._session(session_id)
+        approved = [{"id": r.id, "state": r.state, "statement": r.content["statement"],
+                     "scope": r.content["scope"], "paths": [p["path"] for p in r.content.get("patches", [])]}
+                    for r in self._approved(found["profile"]) if r.id != ruling_id]
+        return sessions_module.conflict_review(found["base"]["ref"], content.get("scope") or {},
+                                               self._artifacts(found, found["expert"]), approved)
+
+    def _stands_on_confirmation(self, author: str, profile: str, content: dict) -> None:
+        turn_id = content.get("confirmation_turn")
+        session_id, _, n = turn_id.rpartition("/") if isinstance(turn_id, str) else ("", "", "")
+        row = self._db.execute(
+            "SELECT t.body FROM turns t JOIN sessions s ON s.id = t.session_id WHERE s.id = ? AND t.n = ? "
+            "AND t.kind = 'confirmation' AND s.expert = ? AND s.profile = ? AND s.case_id = ?",
+            (session_id, int(n) if n.isdigit() else -1, author, profile, content.get("triggering_case"))).fetchone()
+        body = json.loads(row[0]) if row else {}
+        if not row or body["statement"] != content.get("statement") or body["triage"] != content.get("triage"):
+            raise Refused("confirmation", "a ruling stands on its author's recorded confirmation of exactly its "
+                                          "statement and triage, in their own session on its case")
+        if (self._session(session_id)["confirmation"] or {}).get("id") != turn_id:
+            raise Refused("unconfirmed", "the confirmation isn't current: the session's triage or restatement "
+                                         "changed since; confirm again")
+        self._require_routed(self._session(session_id), body["triage"])
+        route = body["triage"]["resolved_route"]
+        if not content.get("patches"):
+            raise Refused("no_patch", f"a ruling on the route {route} carries at least one patch: draft it in "
+                                      "the session after the yes")
+        if outside := {p.get("kind") for p in content.get("patches") or []} - sessions_module.patch_kinds(route):
+            raise Refused("route", f"the confirmed route {route} doesn't patch {', '.join(sorted(map(str, outside)))}")
+
+    def grant_full_case(self, session_id: str, *, actor: str, request_id: str) -> str:
+        """A full-case grant for the session's expert and case only, issued by the
+        plugin at most once per request. The token goes to the expert's screen; it
+        never enters the register, the transcript or the assistant."""
+        with self._snapshot():
+            found, who = self._own_session(session_id, actor)
+        with self._plugin(found["profile"]) as plugin:
+            return issue_grant(self.ledger, lambda: plugin.grant_full_case(found["case_id"], actor=actor),
+                               case_id=found["case_id"], actor=who.person, request_id=request_id)
+
     # -- evidence ----------------------------------------------------------
     # The gate reads through these, inside the command's own transaction.
 
@@ -1762,6 +2315,7 @@ class Register:
         return json.loads(row[0])
 
     def _put_version(self, ruling_id, version, author, profile, content) -> str:
+        self._stands_on_confirmation(author, profile["name"], content)
         manifest = subject_manifest(ruling_id, version, author, profile, content)
         subject_id = digest(manifest)
         self._db.execute(

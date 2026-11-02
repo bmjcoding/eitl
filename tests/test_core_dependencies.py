@@ -29,5 +29,6 @@ def test_the_core_imports_with_temporal_unavailable():
     modules = ", ".join(f"eitl.{p.stem}" for p in CORE if p.stem != "__init__")
     code = (f"import sys; sys.path.insert(0, {str(SRC)!r}); sys.modules['temporalio'] = None; "
             f"import {modules}; print('ok')")
-    done = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True)
+    # -B: isolated mode ignores PYTHONDONTWRITEBYTECODE, and a stale cache can hide a change.
+    done = subprocess.run([sys.executable, "-I", "-B", "-c", code], capture_output=True, text=True)
     assert done.stdout.strip() == "ok", done.stderr

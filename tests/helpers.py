@@ -1,23 +1,28 @@
 """Shared builders for register tests."""
 
 import itertools
+import tomllib
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
-from eitl.canonical import digest
+from eitl.canonical import digest, digest_bytes
 from eitl.conformance import ConformanceReport
 from eitl.evidence import record, value_report
 from eitl.gates import Decision, GateResult
 from eitl.identity import LocalIdentities
-from eitl.plugin import PROTOCOL_VERSION
+from eitl.plugin import PROTOCOL_VERSION, PluginRefused
 from eitl.register import Register
 from eitl.schema import Profile
 
-PROFILE = Profile("refunds", 1, ("region", "product"), ("rules/*.toml", "prompts/*.md"))
-OTHER = Profile("other", 1, ("region",), ("rules/*.toml",))
+# The refunds target's own triage vocabulary and routing.
+TARGET = Path(__file__).resolve().parents[1] / "examples" / "refunds"
+TRIAGE = tomllib.loads((TARGET / "config/eitl/profile.toml").read_text())["triage"]
+PROFILE = Profile("refunds", 1, ("region", "product"), ("rules/*.toml", "prompts/*.md"), triage=TRIAGE)
+OTHER = Profile("other", 1, ("region",), ("rules/*.toml",), triage=TRIAGE)
 
 # ana, ben: experts. lee: expert and expert lead. eng: engineer. bot: platform.
-# out: an expert, but only in another profile. ana@sso is a second login for ana.
+# out, oli: experts, but only in another profile. ana@sso is a second login for ana.
 IDENTITIES = LocalIdentities(
     {
         "ana": {"refunds": ["expert"]},
@@ -26,6 +31,7 @@ IDENTITIES = LocalIdentities(
         "eng": {"refunds": ["engineer"]},
         "bot": {"refunds": ["platform"]},
         "out": {"other": ["expert"]},
+        "oli": {"other": ["expert"]},
     },
     aliases={"ana@sso": "ana"},
 )
@@ -54,9 +60,9 @@ def rid() -> str:
     return str(uuid.uuid4())
 
 
-MEMBERSHIP = {"version": 0, "policy": "refunds-v1", "cases": [  # the triggering case is a member
-    {"case_id": "case_8f2c", "strata": {"region": "EU"}, "policy_stamp": "refunds-v1", "stale": False,
-     "origin": "founding"}]}
+MEMBERSHIP = {"version": 0, "policy": "refunds-v1", "cases": [  # the triggering cases are members
+    {"case_id": case, "strata": {"region": region}, "policy_stamp": "refunds-v1", "stale": False,
+     "origin": "founding"} for case, region in (("case_8f2c", "EU"), ("case_9a1d", "US"))]}
 BASE = "c0ffee"  # the main tree every ruling here is evaluated on until something merges
 
 
@@ -88,6 +94,68 @@ class FakeShipping:
         return digest(f"pr {rc.head['commit']}")[7:47]
 
 
+class FakePlugin:
+    """The case and artifact reads a session makes, for register tests. Each
+    profile's plugin holds its own cases; a person needs a role in its profile."""
+
+    CASES = {
+        "refunds": {"case_8f2c": {"region": "EU", "product": "subscription"},
+                    "case_9a1d": {"region": "US", "product": "hardware"},
+                    "case_7b00": {"region": "EU"}},  # its view doesn't show the product
+        "other": {"case_0th3": {"region": "EU"}},
+    }
+    FILES = {"rules/refunds.toml": ("rules", "cap = 500\n"), "prompts/classify.md": ("prompt", "Classify.\n")}
+
+    def __init__(self, profile="refunds"):
+        self.profile = profile
+
+    def close(self):
+        pass
+
+    def describe(self):
+        return {"source_ref": BASE, "profile": {"name": self.profile, "version": 1}}
+
+    def get_case(self, case_id, *, actor):
+        if not IDENTITIES.resolve(actor, self.profile).roles:
+            raise PluginRefused("role", "no role in this profile")
+        if case_id not in self.CASES[self.profile]:
+            raise PluginRefused("unknown_case", "no such case in this profile")
+        return {"case_id": case_id, "view": {"case_id": case_id, **self.CASES[self.profile][case_id]},
+                "redacted": ["message"], "grades": []}
+
+    def get_artifacts(self, ref, *, actor):
+        return {path: {"digest": digest_bytes(text.encode()), "kind": kind, "text": text}
+                for path, (kind, text) in self.FILES.items()}
+
+
+PLUGINS = {"refunds": FakePlugin, "other": lambda: FakePlugin("other")}
+# The triage the content below is classified with, as the refunds routing resolves it.
+TRIAGED = {"verdict": "expert_correct", "cause": "policy_interpretation", "matching_rules": ["policy"],
+           "resolved_route": "ruling:prompt,rules"}
+
+
+def confirmed(reg, actor, body, *, field="decision", profile="refunds") -> dict:
+    """`body` standing on `actor`'s confirmation: a session on its triggering
+    case, the triage, a restatement of its statement and the actor's yes."""
+    session = reg.open_session(profile, body["triggering_case"], field, run="run-1", actor=actor,
+                               request_id=rid())
+    triage = body.get("triage") or TRIAGED
+    reg.classify(session, triage["verdict"], triage["cause"], actor=actor, request_id=rid())
+    said = reg.turn(session, "assistant", "restatement", {"text": "So the ruling is:",
+                                                         "statement": body["statement"]},
+                    actor=actor, request_id=rid())
+    yes = reg.confirm(session, restatement=said["n"], actor=actor, request_id=rid())
+    return body | {"confirmation_turn": yes["id"], "triage": yes["body"]["triage"],
+                   "statement": yes["body"]["statement"]}
+
+
+def create(reg, body, *, actor="ana", profile="refunds"):
+    """A ruling drafted by hand: the author confirms its statement in a session,
+    then writes the content; the register's conflict review goes in last."""
+    ruling = reg.create(profile, confirmed(reg, actor, body, profile=profile), actor=actor)
+    return reg.review_conflicts(ruling.id, actor=actor) if body.get("conflict_review") else ruling
+
+
 def next_period(reg) -> str:
     built = {p for (p,) in reg._db.execute("SELECT DISTINCT period FROM releases")}
     return next(f"2026-W{w:02d}" for w in range(1, 54) if f"2026-W{w:02d}" not in built)
@@ -114,13 +182,8 @@ def content(statement="Refunds over the regional cap route to manual review.", *
         "statement": statement,
         "scope": {"region": ["EU"], "product": ["subscription"]},
         "triggering_case": "case_8f2c",
-        "triage": {
-            "verdict": "expert_correct",
-            "cause": "policy_interpretation",
-            "matching_rules": ["route-1"],
-            "resolved_route": "ruling:rules",
-        },
-        "confirmation_turn": "turn_44",
+        "triage": TRIAGED,
+        "confirmation_turn": "turn_44",  # replaced by a real confirmation (see `confirmed`)
         "patches": [{"kind": "rules", "path": "rules/refunds.toml", "digest": digest(patch_body)}],
         "expected_value_revisions": [],
         "conflict_review": {
@@ -150,13 +213,15 @@ def content(statement="Refunds over the regional cap route to manual review.", *
 
 def new_register(path=":memory:", gate=None) -> Register:
     reg = Register(path, identities=IDENTITIES, gates=gate or SwitchGate(), clock=Clock(),
-                   shipping=FakeShipping())
+                   shipping=FakeShipping(), plugins=PLUGINS)
     reg.add_profile(PROFILE, passing_report(PROFILE))
     reg.add_profile(OTHER, passing_report(OTHER))
     return reg
 
 
 def sign(reg, ruling_id, actor, capacity, decision, reason=""):
+    if (capacity, decision) == ("author", "approve") and reg.get(ruling_id).state == "draft":
+        reg.review_conflicts(ruling_id, actor=actor)  # the author proposes with the current review
     return reg.sign(
         ruling_id,
         subject_id=reg.get(ruling_id).subject_id,
@@ -177,8 +242,7 @@ def drive(reg, state, *, author="ana", validator="ben", body=None, **over) -> st
         return old
     base = (reg.main_head("refunds") or {"ref": BASE})["ref"]
     over.setdefault("evidence", content()["evidence"] | {"base_commit": base})
-    ruling = reg.create("refunds", content(patch_body=body or rid(), **over), actor=author)
-    rid_ = ruling.id
+    rid_ = create(reg, content(patch_body=body or rid(), **over), actor=author).id
     if state == "draft":
         return rid_
     sign(reg, rid_, author, "author", "approve")

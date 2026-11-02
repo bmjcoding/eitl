@@ -21,8 +21,15 @@ OPERATIONS = (
     "cancel",
     "grade",
     "get_golden",
+    "get_artifacts",
 )
 TERMINAL = frozenset({"succeeded", "failed", "cancelled"})
+
+
+class SourceRefused(ValueError):
+    """The plugin refused to read its target's source: a file or directory that
+    isn't a single-linked regular file or a real directory beneath the trusted
+    target root. The conformance kit counts only this as a source refusal."""
 
 
 class PluginRefused(Exception):
@@ -62,6 +69,11 @@ class Plugin(Protocol):
     def get_golden(self, ref: str) -> dict:
         """Golden membership at a ref. Read only."""
 
+    def get_artifacts(self, ref: str, *, actor: str) -> dict:
+        """The behaviour-defining files at a ref that a session may read and patch
+        (those the profile's patch allowlist covers): {path: {digest, kind, text}}.
+        Read only, and never case data."""
+
 
 class ConformanceHarness(Protocol):
     """What the conformance kit needs from a target besides the operations.
@@ -95,3 +107,12 @@ class ConformanceHarness(Protocol):
     def sinks(self) -> dict[str, str]:
         """Text written to any output the plugin uses beyond Python logging and the
         process's stdout and stderr (log files, trace exporters), for scanning."""
+
+    # Optional. Without it the kit reports source ingestion as untested.
+    def source_variant(self, kind: str, canary: str):
+        """A context manager yielding a callable that builds the real plugin, through
+        its normal ingestion, over an isolated copy of the target's source prepared as
+        `kind` (one of conformance.SOURCE_VARIANTS): the regular source, or one whose
+        prompt file is a symlink, whose prompt directory is a symlink, whose root is a
+        symlink, or whose prompt file is a hard link, each to protected text holding
+        `canary` outside the source. Cleans up on exit."""
