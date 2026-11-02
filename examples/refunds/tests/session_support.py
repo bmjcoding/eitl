@@ -15,6 +15,7 @@ from pathlib import Path
 
 from eitl.evidence import EvidenceGate
 from eitl.execution import LocalExecutor
+from eitl.identity import DEVELOPMENT_SIGNING
 from eitl.providers import ModelResponse
 from eitl.register import Register
 from flow import IDENTITIES, LOCAL, conformance_report
@@ -51,7 +52,8 @@ class SessionWorld:
                                  executor=self.executor, execution=LOCAL)
 
     def open(self) -> Register:
-        return Register(self.root / "register.sqlite3", identities=IDENTITIES, gates=EvidenceGate(),
+        return Register(self.root / "register.sqlite3", identities=IDENTITIES,
+                        signing=DEVELOPMENT_SIGNING, gates=EvidenceGate(),
                         plugins={"refunds": self.plugin})
 
 

@@ -1,0 +1,281 @@
+"""OpenID Connect for EITL, the relying party: authorization code with PKCE,
+EITL a confidential client, and ID tokens checked here.
+
+An ID token is accepted only when all of these hold:
+- it is a compact JWS whose `alg` is RS256 or ES256 (never `none`, never an
+  HMAC: a public key is not a shared secret), signed by exactly one key in the
+  provider's published key set with that `kid`, of the matching key type, and
+  not marked for another use, operation or algorithm;
+- `iss` is the configured issuer exactly; `aud` holds the client id and nothing
+  but audiences the provider's configuration trusts, and when it holds several, or
+  `azp` is present, `azp` is the client id (OIDC Core 3.1.3.7);
+- `exp` is in the future and `iat` (required) and `nbf` (if present) are not, all
+  finite numbers within a small leeway (JSON's NaN and Infinity never parse);
+- `nonce` is the one this flow sent, and `sub` is a non-empty string.
+
+The key set is fetched through the provider's discovery document and kept for an
+hour at most (by a monotonic clock); an expired set is dropped, never used. When a
+token doesn't verify against the set held (a new kid, a kid reused for a new key,
+an expired set), the set is fetched again, at most once a minute, and the token
+checked once more. All HTTP goes through `HttpClient`, so tests use a local fake
+provider and nothing here needs the network. No token, code or verifier is
+ever logged or kept beyond the flow that uses it.
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import math
+import secrets
+import ssl
+import time
+import urllib.error
+import urllib.request
+from typing import Protocol
+from urllib.parse import urlencode, urlsplit
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+
+from .config import Level, Provider
+
+LEEWAY = 30  # seconds of clock difference tolerated on exp, iat and nbf
+KEYS_REFRESH = 60  # at most one extra key-set fetch a minute (an unknown kid, a failed signature)
+KEYS_TTL = 3600  # a fetched key set is used for an hour at most
+MAX_RESPONSE = 1024 * 1024
+ALGORITHMS = {"RS256": "RSA", "ES256": "EC"}
+
+
+class OidcError(Exception):
+    """Sign-in failed. The message is a fixed phrase, never token contents."""
+
+
+class HttpClient(Protocol):
+    def get_json(self, url: str) -> dict: ...
+    def post_form(self, url: str, form: dict, *, auth: tuple[str, str]) -> dict: ...
+
+
+class NoRedirects(urllib.request.HTTPRedirectHandler):
+    """A redirect could lead anywhere, plain http included: it fails instead."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class UrllibClient:
+    """HTTPS only, the system's trust store, no redirects, a timeout and a size
+    cap. A failure is reported by status alone; bodies may hold tokens and are
+    never echoed."""
+
+    def __init__(self, timeout: float = 10.0):
+        self.timeout = timeout
+        self.opener = urllib.request.build_opener(
+            NoRedirects(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+
+    def _fetch(self, request) -> dict:
+        if urlsplit(request.full_url).scheme != "https":
+            raise OidcError("the provider is reached over https only")
+        try:
+            with self.opener.open(request, timeout=self.timeout) as response:
+                body = response.read(MAX_RESPONSE + 1)
+        except urllib.error.HTTPError as exc:
+            raise OidcError(f"the provider answered {exc.code}") from None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise OidcError("the provider could not be reached") from None
+        if len(body) > MAX_RESPONSE:
+            raise OidcError("the provider's response is too large")
+        return _json(body)
+
+    def get_json(self, url):
+        return self._fetch(urllib.request.Request(url, headers={"Accept": "application/json"}))
+
+    def post_form(self, url, form, *, auth):
+        basic = base64.b64encode(f"{_form(auth[0])}:{_form(auth[1])}".encode()).decode()
+        return self._fetch(urllib.request.Request(url, data=urlencode(form).encode(), method="POST", headers={
+            "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded",
+            "Authorization": f"Basic {basic}"}))
+
+
+def _form(value: str) -> str:
+    """client_secret_basic encodes id and secret as form values first (RFC 6749 2.3.1)."""
+    return urlencode({"": value})[1:]
+
+
+def _unique(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise OidcError("a JSON member is repeated")
+        out[k] = v
+    return out
+
+
+def _constant(name):
+    raise ValueError(name)
+
+
+def _json(raw: bytes) -> dict:
+    try:
+        value = json.loads(raw, object_pairs_hook=_unique, parse_constant=_constant)
+    except (ValueError, UnicodeDecodeError):
+        raise OidcError("not JSON") from None
+    if not isinstance(value, dict):
+        raise OidcError("not a JSON object")
+    return value
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def _unb64(text: str) -> bytes:
+    """Lenient on purpose: the signature covers the encoded text, not what it decodes to."""
+    try:
+        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    except (TypeError, ValueError):  # binascii.Error is a ValueError
+        raise OidcError("malformed token") from None
+
+
+def pkce() -> tuple[str, str]:
+    """A PKCE verifier and its S256 challenge."""
+    verifier = secrets.token_urlsafe(48)
+    return verifier, b64url(hashlib.sha256(verifier.encode()).digest())
+
+
+def _public_key(jwk: dict, alg: str):
+    try:
+        if alg == "RS256":
+            n, e = (int.from_bytes(_unb64(jwk[k]), "big") for k in ("n", "e"))
+            key = rsa.RSAPublicNumbers(e, n).public_key()
+            if key.key_size < 2048:
+                raise OidcError("the provider's key is too small")
+            return key
+        if jwk.get("crv") != "P-256":
+            raise OidcError("unsupported curve")
+        x, y = (int.from_bytes(_unb64(jwk[k]), "big") for k in ("x", "y"))
+        return ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1()).public_key()
+    except (KeyError, TypeError, ValueError):
+        raise OidcError("the provider published an unusable key") from None
+
+
+def verify_signature(token: str, keys: list[dict]) -> dict:
+    """The verified claims of a compact JWS, against a published key set."""
+    if not isinstance(token, str) or token.count(".") != 2:
+        raise OidcError("malformed token")
+    head, body, sig = token.split(".")
+    header = _json(_unb64(head))
+    alg, kid = header.get("alg"), header.get("kid")
+    if not isinstance(alg, str) or alg not in ALGORITHMS or "crit" in header:
+        raise OidcError("token algorithm not accepted")
+    matching = [k for k in keys if isinstance(k, dict) and k.get("kid") == kid
+                and k.get("kty") == ALGORITHMS[alg] and k.get("use", "sig") == "sig" and k.get("alg", alg) == alg
+                and _verifies(k.get("key_ops", ["verify"]))]
+    if len(matching) != 1:
+        raise OidcError("no single published key for this token")
+    key, signed, signature = _public_key(matching[0], alg), f"{head}.{body}".encode(), _unb64(sig)
+    try:
+        if alg == "RS256":
+            key.verify(signature, signed, padding.PKCS1v15(), hashes.SHA256())
+        else:  # a JWS ECDSA signature is r and s, 32 bytes each
+            r, s = int.from_bytes(signature[:32], "big"), int.from_bytes(signature[32:], "big")
+            key.verify(encode_dss_signature(r, s), signed, ec.ECDSA(hashes.SHA256()))
+    except InvalidSignature:
+        raise OidcError("token signature not valid") from None
+    return _json(_unb64(body))
+
+
+def _verifies(ops) -> bool:
+    """A JWK's key_ops, when published, must allow verification (RFC 7517 4.3)."""
+    return isinstance(ops, list) and all(isinstance(o, str) for o in ops) and "verify" in ops
+
+
+def numeric_date(value) -> bool:
+    """A JSON NumericDate: a finite number, never a boolean."""
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def check_claims(claims: dict, *, issuer: str, client_id: str, nonce: str, now: float,
+                 trusted: frozenset[str] = frozenset()) -> dict:
+    """The ID token rules of OIDC Core 3.1.3.7 that apply to a code flow."""
+    if claims.get("iss") != issuer:
+        raise OidcError("token issuer not accepted")
+    aud = claims.get("aud")
+    audiences = [aud] if isinstance(aud, str) else aud if isinstance(aud, list) else []
+    if (client_id not in audiences or not all(isinstance(a, str) and (a == client_id or a in trusted)
+                                              for a in audiences)
+            or ((len(audiences) > 1 or "azp" in claims) and claims.get("azp") != client_id)):
+        raise OidcError("token audience not accepted")
+    times = {k: claims.get(k) for k in ("exp", "iat", "nbf")}
+    if not (numeric_date(times["exp"]) and numeric_date(times["iat"])
+            and (times["nbf"] is None or numeric_date(times["nbf"]))):
+        raise OidcError("token times missing or not numbers")
+    if times["exp"] <= now - LEEWAY or times["iat"] > now + LEEWAY or (
+            times["nbf"] is not None and times["nbf"] > now + LEEWAY):
+        raise OidcError("token expired or not yet valid")
+    if not isinstance(claims.get("nonce"), str) or not hmac.compare_digest(claims["nonce"], nonce):
+        raise OidcError("token nonce not this sign-in's")
+    if not isinstance(claims.get("sub"), str) or not claims["sub"]:
+        raise OidcError("token subject missing")
+    return claims
+
+
+class Client:
+    """One identity provider, as EITL's relying party."""
+
+    def __init__(self, provider: Provider, http: HttpClient, clock, monotonic=time.monotonic):
+        self.provider, self.http, self.clock, self.monotonic = provider, http, clock, monotonic
+        self._metadata, self._keys, self._fetched = None, [], None
+
+    def metadata(self) -> dict:
+        if self._metadata is None:
+            found = self.http.get_json(self.provider.issuer.rstrip("/") + "/.well-known/openid-configuration")
+            if found.get("issuer") != self.provider.issuer:
+                raise OidcError("the discovery document names another issuer")
+            for k in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
+                if not isinstance(found.get(k), str) or urlsplit(found[k]).scheme != "https":
+                    raise OidcError("the discovery document is incomplete")
+            self._metadata = found
+        return self._metadata
+
+    def authorize_url(self, *, redirect_uri: str, state: str, nonce: str, challenge: str,
+                      step_up: bool = False, level: Level | None = None) -> str:
+        params = {"response_type": "code", "client_id": self.provider.client_id, "redirect_uri": redirect_uri,
+                  "scope": "openid", "state": state, "nonce": nonce, "code_challenge": challenge,
+                  "code_challenge_method": "S256"}
+        if step_up:  # sign in again, now, at the level a signature needs
+            params |= {"prompt": "login", "max_age": "0"}
+            if level is not None and level.acr:
+                params["acr_values"] = " ".join(sorted(level.acr))
+        endpoint = self.metadata()["authorization_endpoint"]
+        return endpoint + ("&" if urlsplit(endpoint).query else "?") + urlencode(params)
+
+    def _key_set(self, *, again: bool = False) -> list[dict]:
+        """The published keys: fetched first, and again (at most once a minute)
+        when a token didn't verify. An expired set is dropped."""
+        now = self.monotonic()
+        age = None if self._fetched is None else now - self._fetched
+        if age is not None and age >= KEYS_TTL:
+            self._keys = []  # never used, even if the next fetch fails
+        if age is None or (again and age >= KEYS_REFRESH):
+            found = self.http.get_json(self.metadata()["jwks_uri"]).get("keys")
+            self._keys, self._fetched = (found if isinstance(found, list) else []), now
+        return self._keys
+
+    def exchange(self, code: str, *, redirect_uri: str, verifier: str, nonce: str) -> dict:
+        """Redeem the code with the verifier and the client's secret; the verified
+        ID token's claims. Only the ID token is used."""
+        answer = self.http.post_form(self.metadata()["token_endpoint"], {
+            "grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri,
+            "code_verifier": verifier}, auth=(self.provider.client_id, self.provider.client_secret))
+        token = answer.get("id_token")
+        if not isinstance(token, str):
+            raise OidcError("the provider returned no ID token")
+        try:
+            claims = verify_signature(token, self._key_set())
+        except OidcError:  # once more, with the keys fetched again if the throttle allows
+            claims = verify_signature(token, self._key_set(again=True))
+        return check_claims(claims, issuer=self.provider.issuer, client_id=self.provider.client_id,
+                            nonce=nonce, now=self.clock(), trusted=self.provider.audiences)

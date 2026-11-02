@@ -24,7 +24,7 @@ A pure library with no I/O beyond its SQLite store.
 | `schema.py` | Profiles, the ruling schema, and approval subject manifests. Shape is checked on every write; readiness is checked before a ruling can leave draft. |
 | `canonical.py` | Canonical JSON and `sha256:` digests. `approval_subject_id = sha256(canonical_json(manifest))`. |
 | `register.py` | The register: rulings, versions, subjects, signatures and transitions; from step 4 also golden governance, release candidates and main's head. |
-| `identity.py` | The identity adapter interface plus a local development adapter. Comparisons use the resolved *person*, never the login. |
+| `identity.py` | The identity adapter interface plus a local development adapter. Comparisons use the resolved *person*, never the login. An adapter reporting groups gets its roles from the profile's governed `access` bindings. The signing policy: by default a signature needs a sign-in attestation (see the web service); `DEVELOPMENT_SIGNING`, for local tools and tests, must be named. |
 | `gates.py` | Evidence gates. The register asks and the evidence layer (step 3) answers. Only `pass` proceeds. |
 
 The register is insert-only, and its rules live in the database file as triggers, so
@@ -319,6 +319,31 @@ are request and response over that store, and there is no long-lived workspace.
 | Full values (EITL-03) | `grant_full_case(session)` asks the plugin for a grant bound to the session's expert and case, at most once per request (the effect ledger); the token goes to the expert's screen and never enters the register, the transcript or the assistant. |
 | The session assistant | `Assistant(provider, model).reply(register, session)`: a short tool-using loop through `ModelProvider`. Its tools (`read_file`, `search`, `edit_file`, `get_case_view`, `list_rulings_in_scope`) are pure functions in `sessions.py` over a snapshot of plain data (the start's redacted view, the rulings in scope, the base's artifacts, the stored draft), taking only text arguments (anything else is a recorded tool error). No tool holds a plugin, an executor, a file system or a socket, so it can't run, check or submit anything. It restates and waits for the yes before it edits; `edit_file` returns a draft against the base file's digest, and storing it is a register command. What the model says, a "yes" included, is text. **Bounded:** 12 tool calls and 256 KiB of recorded turns per reply, reads 200 lines at a time with lines cut at 300 characters, search stopping at 50 matches without splitting files, answers cut at 4,000 characters; a call whose arguments are over 140 KiB isn't run but recorded as a tool error, a tool output over 64 KiB is replaced by an error, and tool errors never echo a whole argument. The whole model request (system, tools, messages and their wrappers) fits 128 KiB: it always carries the start trace, the latest triage, restatement and confirmation and the expert's latest message, the newest other turns fill the rest, and which turns were left out is recorded as a `context` turn; if the pinned part can't fit, no model is asked and the reason is recorded. The register keeps the whole transcript. |
 
+### The web service and sign-in (`src/eitl/web/`, optional)
+
+Server-rendered pages and a JSON API over the register's own commands and reads, with
+OpenID Connect sign-in. It decides nothing about rulings: it signs people in, shows them
+things, and passes what they did to the register with the subject or turn they were
+shown. It is an optional dependency group (`web`: uvicorn and `cryptography`, hash-locked
+under the same `exclude-newer` gate); the core never imports it, which a test proves.
+
+| Piece | What it is |
+|---|---|
+| Pages and API | Every path `/x` renders a page and `/api/x` returns the same data as JSON. Queues per profile (my drafts, to validate, the lead's disputes, tripwire reviews, invariant proposals, stale golden cases and golden changes to validate, the open release candidate); ruling detail (statement, the subject manifest, an evidence summary: the next gate's decision and reasons, the approvals with how each signer signed in); the session view (case anchor and redacted view, transcript, draft; say, classify, pick a route, ask the assistant, confirm a restatement, draft the ruling, get a full-case grant); the release candidate and its final-review manifest. A profile's pages need a role in it. |
+| Writes | Every write is a POST, and before any route runs it needs this service's `Origin` and the session's CSRF token (form field or `X-CSRF-Token` header); there is no write without a session. Every write names what the person was shown: a ruling's subject id, an invariant proposal, a golden change or membership, a release manifest, or the session's latest turn (a write from an older view is refused as stale; a confirmation names a restatement the session displayed). Bodies are at most 256 KiB, forms or JSON, with no repeated field. |
+| Sessions | Server-side, in memory, keyed by the SHA-256 of a random cookie value: `__Host-eitl`, `Secure`, `HttpOnly`, `SameSite=Strict`, 8 hours from sign-in at most and 30 minutes idle. Sign-in always starts a new session with a new value (no fixation). A restart signs everyone out. The provider's redirect back is cross-site, so the sign-in flow (state, nonce, PKCE verifier) is kept against its own `SameSite=Lax` cookie for 10 minutes, used once, and the callback page continues by a same-site refresh. |
+| Sign-in | OIDC authorization code with PKCE (S256), EITL a confidential client (`client_secret_basic`). The ID token must be RS256 or ES256 (never `none` or an HMAC), signed by exactly one published key of that `kid` and type whose `use` and `key_ops` allow verification; `iss` exactly the issuer; `aud` holding the client id and only audiences the provider's configuration trusts, with `azp` the client id when there are several or `azp` is present; `exp` future, `iat` (required) and `nbf` not, finite numbers within 30 s (JSON's NaN and Infinity never parse); the flow's own `nonce`; a `sub`. Keys come from discovery (whose `issuer` must match) and are kept an hour at most by a monotonic clock, an expired set dropped; a token that doesn't verify fetches them again, at most once a minute, and is checked once more. All provider HTTP goes through a pluggable client (HTTPS only, no redirects, 10 s timeout), so tests use a local fake provider and no network. A browser's new sign-in flow replaces its last; flows are swept every minute and capped. Signing in again ends the session the browser had, whether or not the provider's redirect carries its cookie. |
+| People and roles | `(iss, sub)` maps to a canonical person through a provisioned people table (a governed file, never derived from email or at sign-in). **Which groups grant each role, and the EITL level a signature needs, are in the governed profile** (`access: {roles: {role: [group names]}, sign_level}`), resolved at the version being acted on (a ruling's subject's). **Viewing and signing use different versions, on purpose:** a profile's pages show to whoever its *current* version's bindings give a role (so removing a group from the latest version also hides older rulings from it), while a signature is made under the version its subject names, whose roles and level apply however the profile changed since (a command governed by the profile as a whole, like a golden change or the release review, uses the latest version, resolved when the signature starts). The intent records that version, the step-up asks the provider for that version's level, the attestation names it, and the register checks it. The service file only translates per provider: the groups claim, which claim value stands for each group name, and which `acr`/`amr` values meet each level; that translation's digest is kept in every signature's audit record. A principal in no row can view what its groups allow and can't write or sign; two accounts of one person are one person to the two-person rule. |
+| Step-up at signing | A signature (`sign`, `clear_tripwire`, `decide_invariant`, `review_release`, `propose_golden_change`, `sign_golden_change`) is three steps: the POST names the subject the session was shown and holds an **intent with its own id and digest** (the register command and its arguments); the person signs in again at the provider (`prompt=login`, `max_age=0`, the level's `acr_values`) **as the same account**, in a flow bound to that intent; the verified sign-in becomes a **server-issued attestation** for this session, intent and profile, expiring 5 minutes after `auth_time` (missing: none is issued); a final POST naming the intent runs the one command. A new or cancelled intent ends its flows and attestation; a form or callback for another intent is refused. **The register is where it's enforced:** by default it signs only with an attestation, which it consumes once (also durably, in `signing_uses`) inside the command, and checks against the intent the command signs, the session, the profile, the profile's level, and a principal the identity adapter maps to the signer. `DEVELOPMENT_SIGNING` (no sign-in) must be passed explicitly and is named in each record it signs; the web service refuses to start over a register that signs with anything but its own attestations, unless its service file says `development = true` and the register uses `DEVELOPMENT_SIGNING`. The row keeps the person and the audit claims `{id, session, iss, sub, auth_time, acr, amr, levels, translation, level}`, exactly, as JSON with finite numbers; never a token. |
+| Load | One request thread owns SQLite and the sessions; at most 64 requests wait for it (more get 503 at once), uvicorn's concurrency is bounded, and provider calls time out at 10 s. **The session assistant is off by default** (no `--assistant`). Its 60 s deadline is cooperative: checked before each model request, it can't stop a call already waiting. So before enabling a real model adapter, that adapter's calls need a hard end-to-end deadline of their own; moving model and provider waits off the SQLite thread is a later capacity step. |
+| Logs | The route name and status only. Uvicorn's access log is off (it would write the callback's authorization code); an unexpected failure is logged and shown as an opaque reference, never its text. Every response carries its `Content-Type`, `Content-Security-Policy: default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`, `nosniff`, `no-referrer`, `no-store` and `DENY`; pages have no script and no inline style, and every value is escaped. |
+
+Run it with `python -m eitl.web --config web.toml --register module:open_register`
+(`open_register(identities, signing)` builds the deployment's Register over the adapter
+and the attestations it is given). The service file names the public origin, the
+providers (issuer, client id, client-secret file, groups claim and claim values, the
+provider's values for each level, trusted extra audiences), and the people file.
+
 ## Exit criteria and where they're tested
 
 | Requirement | Adversarial test |
@@ -371,12 +396,12 @@ system configuration, so a signing or hook setup on the machine doesn't touch th
 repositories).
 
 ```sh
-uv sync --locked          # dev tools only (pytest, hypothesis); hashes from uv.lock
-uv run pytest             # fast tier: 537 tests, about 50 seconds
+uv sync --locked          # dev tools and the web group (uvicorn, cryptography); hashes from uv.lock
+uv run pytest             # fast tier: 670 tests, about 50 seconds
 # Temporal tiers: the pinned servers first (fetched once, sha256-checked, into .cache/)
 uv run python -I scripts/temporal_servers.py
 uv run --group temporal pytest -m temporal   # 36 workflow tests, about 70 seconds
-uv run --group temporal pytest -m deep       # 61 end-to-end tests and worker kills; about 2 minutes
+uv run --group temporal pytest -m deep       # 62 end-to-end tests and worker kills; about 2 minutes
 uv run python examples/refunds/scripts/conformance.py   # prints a conformance report
 uv run python -I examples/refunds/scripts/make_cases.py # regenerates the fake data identically
 ```
@@ -391,8 +416,9 @@ live in the deep tier (module-level `pytestmark = pytest.mark.deep`):
 `test_session_assistant.py`. So do the worker kills and the 50-case run.
 
 There are no runtime dependencies; the library is standard library only. Temporal is
-an optional dependency group, used only by `eitl.durable`; a test proves the core
-imports with it unavailable. Tests never download a server: they pass the cached,
+an optional dependency group, used only by `eitl.durable`, and so is the web stack,
+used only by `eitl.web` (it's a default group, so the fast tier runs the web tests); a
+test proves the core imports with both unavailable. Tests never download a server: they pass the cached,
 re-verified binaries to `start_local(dev_server_existing_path=...)` and
 `start_time_skipping(test_server_existing_path=...)` (Temporal CLI 1.9.1 and the
 test server 1.40.0, the versions `temporalio` 1.34.0 uses). Dev
@@ -539,8 +565,10 @@ Blacksand substrate with lost-result recovery and containment.
   session records and resolves a triage that routes to one of them, but creates only
   rulings. The conflict review is the mechanical MVP form (above); a model's explanation
   of a contradiction is advisory text in the transcript.
-- **The UI service:** the session pages, their HTTP API, authentication and the real
-  model adapters.
+- **The web service's deployment:** Pod manifests with the manifest and native lockdown
+  tests, the service proxy principal, the plugin's HTTPS binding, OIDC back-channel
+  logout, and the real model adapters. The service itself, its sign-in and step-up are
+  built (above) and tested locally against a fake provider.
 
 Adapters planned behind the existing interfaces:
 

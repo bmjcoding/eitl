@@ -30,6 +30,7 @@ def stored(tmp_path):
                      request_digest="d", receipts=True, deadline=None)
     reg.ledger.finish("eitl-k", "succeeded", result_ref="r")
     reg.ledger.reserve("approval/refunds/r1", "wf")
+    reg._db.execute("INSERT INTO signing_uses VALUES ('att-1', 'now')")  # as an attested signature writes
     raw = sqlite3.connect(path, isolation_level=None)  # no pragmas, no library code
     yield reg, raw, ruling_id
     raw.close()

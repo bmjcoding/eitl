@@ -34,7 +34,7 @@ from eitl.evidence import (
     results_by_pair,
 )
 from eitl.execution import ExecutionConfig, LocalExecutor
-from eitl.identity import LocalIdentities
+from eitl.identity import DEVELOPMENT_SIGNING, LocalIdentities
 from eitl.ids import timestamp, utc_now
 from eitl.register import Register
 from eitl.sessions import ruling_patches
@@ -151,7 +151,8 @@ def make_world(root: Path, *, stale=(), seed=None, gate=None, members=GOLDEN, ad
     adopted by three people including the lead, unless `adopted` is false."""
     target = small_target(root, stale=stale, members=members, old_stamps=old_stamps, min_cases=min_cases,
                           tripwire_pct=tripwire_pct)
-    register = Register(root / "register.sqlite3", identities=IDENTITIES, gates=gate or EvidenceGate(),
+    register = Register(root / "register.sqlite3", identities=IDENTITIES,
+                        signing=DEVELOPMENT_SIGNING, gates=gate or EvidenceGate(),
                         plugins={"refunds": lambda: world.plugin()})
     world = World(root, target, register, seed)
     with closing(world.plugin()) as plugin:
@@ -188,7 +189,7 @@ def create_ruling(world: World, patches, *, author="ana", statement=STATEMENT,
         "triggering_case": triggering, "triage": yes["body"]["triage"], "confirmation_turn": yes["id"],
         "patches": ruling_patches(patches), "expected_value_revisions": [], "conflict_review": None,
         "dry_runs": [], "evidence": None, "supersedes": None}, actor=author)
-    return reg.review_conflicts(ruling.id, actor=author).id
+    return reg.review_conflicts(ruling.id, subject_id=reg.get(ruling.id).subject_id, actor=author).id
 
 
 def evaluate(world: World, ruling_id: str, patches, *, workflow_id: str, repeats=None,
