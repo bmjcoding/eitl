@@ -14,6 +14,14 @@ the authorised full-case payload. Log records are captured where every logger
 handles them, whatever its handlers or propagation, along with the process's
 stdout and stderr and any further sinks the harness declares.
 
+Source ingestion: if the harness offers `source_variant`, the kit builds the real
+plugin, inside its capture, over a regular source and over sources whose prompt
+file, prompt directory or root is a symlink, or whose prompt file is a hard link,
+each to protected text holding a canary. The regular one must work; each link
+variant must be refused with SourceRefused (any other exception is a crash, not a
+refusal); the canaries are scanned like the rest. Without the hook, ingestion is
+reported untested, never passed.
+
 Passing conformance shows the paths work and redact. It is never accuracy
 evidence.
 """
@@ -25,13 +33,14 @@ import secrets
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
 
-from .plugin import OPERATIONS, PROTOCOL_VERSION, TERMINAL, ConformanceHarness, Plugin, PluginRefused
+from .plugin import OPERATIONS, PROTOCOL_VERSION, TERMINAL, ConformanceHarness, Plugin, PluginRefused, SourceRefused
 
 KIT_VERSION = "0.2"
 FIXTURE_VERSION = "2"
 FIXTURE_COUNT = 3
 MAX_ADVANCES = 200
 UNSCANNED = "get_full_case"  # the authorised path, which must return the canaries
+SOURCE_VARIANTS = ("regular", "file_symlink", "parent_symlink", "root_symlink", "hard_link")
 
 
 @dataclass
@@ -42,6 +51,8 @@ class ConformanceReport:
     profile: dict | None = None  # {name, version}: the profile whose plugin ran the kit
     paths_covered: list[str] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
+    untested: list[str] = field(default_factory=list)  # rules the harness gave the kit no way to test
+    source_variants: dict = field(default_factory=dict)  # {kind: "read" | "refused"}
     cleanup: dict = field(default_factory=dict)
     note: str = "Conformance shows paths and redaction work; it is not accuracy evidence."
 
@@ -142,6 +153,39 @@ class _Kit:
                 if view.get("case_id") != case_id:
                     self.fail(f"get_case {when}: wrong case returned")
 
+    def ingestion(self):
+        """The plugin's own ingestion over prepared sources: only a regular source is read."""
+        variant = getattr(self.h, "source_variant", None)
+        if variant is None:
+            self.report.untested.append("source ingestion: the harness has no source_variant hook")
+            return
+        for kind in SOURCE_VARIANTS:
+            canary = f"CANARY{secrets.token_hex(8)}"
+            self.canaries.append(canary)
+            with variant(kind, canary) as make:
+                try:
+                    plugin = make()
+                except SourceRefused as exc:
+                    self.p.outputs.append((f"source {kind} refusal", str(exc)))
+                    self.report.source_variants[kind] = "refused"
+                    if kind == "regular":
+                        self.fail("source ingestion: the regular source was refused")
+                    continue
+                except Exception as exc:
+                    self.p.outputs.append((f"source {kind} error", f"{type(exc).__name__}: {exc}"))
+                    self.fail(f"source ingestion: {kind}: the plugin crashed ({type(exc).__name__}), "
+                              "which is not a source refusal")
+                    continue
+                try:
+                    artifacts = plugin.get_artifacts(plugin.describe()["source_ref"], actor=self.h.expert)
+                    self.p.outputs.append((f"source {kind} artifacts", json.dumps(artifacts, sort_keys=True)))
+                    self.report.source_variants[kind] = "read"
+                    if kind != "regular":
+                        self.fail(f"source ingestion: a {kind} source was read")
+                finally:
+                    plugin.close()
+        self.path("source_ingestion")
+
     def run(self):
         p, h = self.p, self.h
 
@@ -157,6 +201,7 @@ class _Kit:
         base_ref = info["source_ref"]
         self.report.profile = {k: info["profile"][k] for k in ("name", "version")}
         self.path("describe")
+        self.ingestion()
 
         # Fixtures: a distinct canary in every sensitive field of every case.
         if not h.sensitive_fields:
@@ -169,7 +214,7 @@ class _Kit:
             for _ in range(FIXTURE_COUNT)
         }
         ids = list(planted)
-        self.canaries = [c for fields in planted.values() for c in fields.values()]
+        self.canaries += [c for fields in planted.values() for c in fields.values()]
         h.load_fixtures([h.make_fixture(case_id, fields) for case_id, fields in planted.items()])
 
         # Proof of planting: every canary is in its field, read back through an
@@ -189,6 +234,12 @@ class _Kit:
         if {c["case_id"] for c in golden.get("cases", [])} & set(ids):
             self.fail("get_golden: fixtures entered golden membership")
         self.path("get_golden")
+
+        # Artifacts: what a session may read, scanned like everything else.
+        artifacts = p.get_artifacts(base_ref, actor=h.expert)
+        if not isinstance(artifacts, dict) or not artifacts:
+            self.fail("get_artifacts: no behaviour-defining files at the base")
+        self.path("get_artifacts")
 
         self.views(ids, "before runs")
         self.refused("get_case unknown", lambda: p.get_case("fixture-missing", actor=h.expert))

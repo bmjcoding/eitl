@@ -4,13 +4,17 @@ import pytest
 
 from eitl.canonical import digest
 from eitl.register import Refused
-from helpers import drive, sign
+from helpers import confirmed, drive, sign
 
 
-def _revise(reg, ruling_id, actor, text):
-    ruling = reg.get(ruling_id)
-    return reg.revise(ruling_id, ruling.content | {"statement": text},
-                      subject_id=ruling.subject_id, actor=actor, request_id=f"{actor}-{text}")
+def _revision(reg, ruling_id, actor, text):
+    """The reviser's wording, confirmed in the reviser's own session."""
+    return confirmed(reg, actor, reg.get(ruling_id).content | {"statement": text})
+
+
+def _revise(reg, ruling_id, actor, text, content=None):
+    return reg.revise(ruling_id, content or _revision(reg, ruling_id, actor, text),
+                      subject_id=reg.get(ruling_id).subject_id, actor=actor, request_id=f"{actor}-{text}")
 
 
 def _queue(reg):
@@ -32,14 +36,14 @@ def test_eitl_13_the_second_revision_is_not_applied_and_makes_the_dispute(reg):
     sign(reg, ruling_id, "ben", "author", "approve")
     before = reg.get(ruling_id)
 
-    after = _revise(reg, ruling_id, "ana", "Round two.")
+    revision = _revision(reg, ruling_id, "ana", "Round two.")
+    after = _revise(reg, ruling_id, "ana", "Round two.", revision)
 
     assert after.state == "disputed" and _queue(reg) == [ruling_id]
     assert (after.version, after.content, after.author) == (before.version, before.content, "ben")
     refused = after.signatures[-1]
     assert refused.decision == "revise"
-    assert refused.reason == "revision not applied: " + digest(
-        before.content | {"statement": "Round two."})
+    assert refused.reason == "revision not applied: " + digest(revision)
 
 
 @pytest.mark.parametrize("first, second", [("reject", "revise"), ("revise", "reject")])
@@ -72,7 +76,8 @@ def test_nobody_but_the_lead_can_act_on_a_dispute(reg):
     with pytest.raises(Refused, match="role"):
         sign(reg, ruling_id, "ben", "lead", "approve")
     with pytest.raises(Refused):
-        reg.edit(ruling_id, reg.get(ruling_id).content | {"statement": "Sneaky."}, actor="ana")
+        reg.edit(ruling_id, confirmed(reg, "ana", reg.get(ruling_id).content | {"statement": "Sneaky."}),
+                 actor="ana")
     assert reg.get(ruling_id).state == "disputed"
 
 
@@ -90,8 +95,8 @@ def test_agreement_resets_the_round_count(reg):
     sign(reg, ruling_id, "ben", "validator", "reject", "one")
     sign(reg, ruling_id, "ana", "author", "approve")
     sign(reg, ruling_id, "ben", "validator", "approve")
-    reg.edit(ruling_id, reg.get(ruling_id).content | {"statement": "Changed after validation."},
-             actor="ana")
+    reg.edit(ruling_id, confirmed(reg, "ana", reg.get(ruling_id).content
+                                  | {"statement": "Changed after validation."}), actor="ana")
     sign(reg, ruling_id, "ana", "author", "approve")
     assert sign(reg, ruling_id, "ben", "validator", "reject", "two").state == "draft"
 

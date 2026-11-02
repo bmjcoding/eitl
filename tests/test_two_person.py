@@ -3,7 +3,7 @@
 import pytest
 
 from eitl.register import Refused
-from helpers import drive, sign
+from helpers import confirmed, drive, sign
 
 
 def test_eitl_12_author_cannot_validate_their_own_ruling(reg):
@@ -44,7 +44,7 @@ def test_only_experts_in_this_profile_validate(reg, actor):
 
 def test_a_validator_who_revises_becomes_the_author_and_cannot_then_validate(reg):
     ruling_id = drive(reg, "proposed", author="ana")
-    reg.revise(ruling_id, reg.get(ruling_id).content | {"statement": "Ben's wording."},
+    reg.revise(ruling_id, confirmed(reg, "ben", reg.get(ruling_id).content | {"statement": "Ben's wording."}),
                subject_id=reg.get(ruling_id).subject_id, actor="ben", request_id="r-1")
     assert reg.get(ruling_id).author == "ben"
     sign(reg, ruling_id, "ben", "author", "approve")

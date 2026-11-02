@@ -6,7 +6,7 @@ import pytest
 
 from eitl.gates import Decision
 from eitl.register import Refused
-from helpers import build, drive, ship
+from helpers import build, confirmed, drive, ship
 
 
 def test_eitl_14_build_with_an_open_dispute_skips_and_lists_it(reg):
@@ -64,7 +64,8 @@ def test_a_drop_returns_the_ruling_to_draft_with_the_reason(reg):
 def test_a_ruling_edited_in_a_candidate_blocks_the_merge_until_it_is_dropped(reg):
     ruling_id = drive(reg, "in_release_candidate")
     period = reg.release_candidate("refunds", "2026-W01").id.split("/")[1]
-    reg.edit(ruling_id, reg.get(ruling_id).content | {"statement": "An edited statement."}, actor="ana")
+    reg.edit(ruling_id, confirmed(reg, "ana", reg.get(ruling_id).content | {"statement": "An edited statement."}),
+             actor="ana")
     assert reg.get(ruling_id).state == "draft"
     with pytest.raises(Refused, match="changed since it was built"):
         ship(reg, period)

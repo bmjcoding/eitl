@@ -10,7 +10,7 @@ from hypothesis import strategies as st
 from eitl.canonical import canonical_json, digest
 from eitl.gates import Decision
 from eitl.register import Refused, StaleSubject
-from helpers import build, drive, new_register, rid, sign
+from helpers import build, confirmed, drive, new_register, rid, sign
 
 
 def test_subject_id_is_the_sha256_of_the_canonical_manifest(reg):
@@ -39,7 +39,8 @@ def test_eitl_15_replaying_an_old_approval_is_refused(reg):
     old_subject, request = reg.subject(ruling_id).id, rid()
     reg.sign(ruling_id, subject_id=old_subject, capacity="validator", decision="approve",
              actor="ben", request_id=request)
-    reg.edit(ruling_id, reg.get(ruling_id).content | {"statement": "New text."}, actor="ana")
+    reg.edit(ruling_id, confirmed(reg, "ana", reg.get(ruling_id).content | {"statement": "New text."}),
+             actor="ana")
     sign(reg, ruling_id, "ana", "author", "approve")
     current = reg.get(ruling_id).subject_id
 
@@ -60,7 +61,8 @@ def test_eitl_15_replaying_an_old_approval_is_refused(reg):
 
 def test_an_approval_never_transfers_to_a_replacement_subject(reg):
     ruling_id = drive(reg, "validated")
-    reg.edit(ruling_id, reg.get(ruling_id).content | {"statement": "Changed."}, actor="ana")
+    reg.edit(ruling_id, confirmed(reg, "ana", reg.get(ruling_id).content | {"statement": "Changed."}),
+             actor="ana")
     ruling = sign(reg, ruling_id, "ana", "author", "approve")
     assert ruling.state == "proposed"  # needs a fresh validator signature
 
@@ -107,6 +109,8 @@ def test_changing_any_pinned_input_creates_a_new_subject_and_returns_to_draft(fi
         changed[outer][inner] = PINNED[field]
     else:
         changed[field] = PINNED[field]
+    if field == "statement":  # a new statement needs the author's yes to it
+        changed = confirmed(reg, "ana", changed)
     after = reg.edit(ruling_id, changed, actor="ana")
     assert after.subject_id != before.subject_id
     assert after.state == "draft"
@@ -122,8 +126,8 @@ def test_a_concurrent_edit_from_another_connection_makes_the_signature_stale(tmp
     viewer, editor = new_register(path), new_register(path)
     ruling_id = drive(viewer, "proposed")
     seen = viewer.subject(ruling_id).id
-    editor.edit(ruling_id, editor.get(ruling_id).content | {"statement": "Edited elsewhere."},
-                actor="ana")
+    editor.edit(ruling_id, confirmed(editor, "ana", editor.get(ruling_id).content
+                                     | {"statement": "Edited elsewhere."}), actor="ana")
     with pytest.raises(StaleSubject):
         viewer.sign(ruling_id, subject_id=seen, capacity="validator", decision="approve",
                     actor="ben", request_id=rid())
@@ -152,8 +156,9 @@ def test_racing_sign_and_edit_never_validate_a_subject_nobody_signed(tmp_path):
 
         def editor(ruling_id=ruling_id, barrier=barrier):
             reg = new_register(path)
+            edited = confirmed(reg, "ana", reg.get(ruling_id).content | {"statement": f"Edited {rid()}."})
             barrier.wait()
-            reg.edit(ruling_id, reg.get(ruling_id).content | {"statement": rid()}, actor="ana")
+            reg.edit(ruling_id, edited, actor="ana")
             reg.close()
 
         threads = [threading.Thread(target=signer), threading.Thread(target=editor)]

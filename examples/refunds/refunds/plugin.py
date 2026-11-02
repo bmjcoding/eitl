@@ -24,8 +24,10 @@ successor work.
 import hashlib
 import json
 import logging
+import os
 import secrets
 import sqlite3
+import stat
 import time
 import tomllib
 from contextlib import contextmanager
@@ -38,7 +40,7 @@ from eitl.evidence import REUSE_UNAVAILABLE
 from eitl.execution import ExecutionConfig, ExecutionError, Executor, RunRecord, RunRequest
 from eitl.identity import EXPERTS, IdentityAdapter, UnknownIdentity
 from eitl.ids import new_id, timestamp, utc_now
-from eitl.plugin import PROTOCOL_VERSION, PluginRefused
+from eitl.plugin import PROTOCOL_VERSION, PluginRefused, SourceRefused
 from eitl.schema import Profile
 
 from .policy import DECISIONS, PUBLIC_FIELDS, SENSITIVE_FIELDS, CaseError, RulesError, load_rules, validate_case
@@ -216,9 +218,7 @@ class RefundsPlugin:
         self._clock = clock
         self._grant_ttl = grant_ttl
         self._db = _open_store(store_path)
-        target = Path(target_dir)
-        files = {p: (target / p).read_bytes() for p in DATA_FILES}
-        files |= {f"refunds/{f.name}": f.read_bytes() for f in sorted((target / "refunds").glob("*.py"))}
+        files = read_source(target_dir)
         files |= {path: (EITL_PACKAGE / name).read_bytes() for path, name in VENDORED.items()}
         self._source_ref = self._put_tree(files)
         raw_profile = tomllib.loads(self._file(self._source_ref, "config/eitl/profile.toml").decode())
@@ -1100,6 +1100,16 @@ class RefundsPlugin:
             raise PluginRefused("golden", "the membership file is malformed") from None
         return {"ref": ref, **membership}
 
+    def get_artifacts(self, ref: str, *, actor: str) -> dict:
+        """The files a session may read and patch at a ref: exactly those the
+        profile's patch allowlist covers (rules and prompts). Cases, the answer key
+        and the golden membership never leave through here."""
+        if not self._who(actor).roles:
+            raise PluginRefused("role", "no role in this profile")
+        return {path: {"digest": key, "kind": PATCH_KINDS[path.split("/")[0] + "/"],
+                       "text": self._blob(key).decode()}
+                for path, key in self._tree(ref).items() if self._profile.allows_path(path)}
+
     # -- source control ------------------------------------------------------
     # Trees move between this store and the target's repository as git objects.
     # Writing objects changes nothing: only a ref moving does, and the platform
@@ -1166,6 +1176,71 @@ class RefundsPlugin:
         for (record,) in self._db.execute("SELECT record FROM attempts WHERE record IS NOT NULL"):
             count += len(json.loads(record)["model"])
         return count
+
+
+def read_source(target_dir) -> dict[str, bytes]:
+    """The target's files, each a single-linked regular file beneath the trusted
+    target root.
+
+    The root is the trust boundary: it is opened without following a link and must
+    be a real directory (the directories above it are the operator's). Every path
+    is walked from the root's descriptor, one component at a time, with O_NOFOLLOW:
+    a symlinked file or a symlinked directory on the way is refused, not followed,
+    and a swap during the walk can't redirect it. On the open descriptor the file
+    must be regular with exactly one link: a hard link would make an allowlisted
+    name another name for a file elsewhere (a case export, say). Anything else is
+    SourceRefused.
+    """
+    try:
+        root = os.open(target_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise SourceRefused(f"source: the target root is not a real directory ({exc.strerror})") from None
+    try:
+        files = {path: _read_beneath(root, path) for path in DATA_FILES}
+        code = _open_beneath(root, "refunds", directory=True)
+        try:
+            for name in sorted(os.listdir(code)):
+                if name.endswith(".py"):
+                    files[f"refunds/{name}"] = _read_beneath(code, name)
+        finally:
+            os.close(code)
+        return files
+    finally:
+        os.close(root)
+
+
+def _open_beneath(root: int, path: str, *, directory=False) -> int:
+    parts, fd = path.split("/"), root
+    try:
+        for i, part in enumerate(parts):
+            last = i == len(parts) - 1
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | (
+                os.O_DIRECTORY if directory or not last else 0)
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except OSError as exc:
+                raise SourceRefused(f"source: {path} is not a regular file beneath the target root "
+                                    f"({exc.strerror})") from None
+            if fd != root:
+                os.close(fd)
+            fd = child
+        found = os.fstat(fd)
+        if not (stat.S_ISDIR(found.st_mode) if directory else stat.S_ISREG(found.st_mode)):
+            raise SourceRefused(f"source: {path} is not a regular file beneath the target root")
+        if not directory and found.st_nlink != 1:
+            raise SourceRefused(f"source: {path} is not a regular file beneath the target root "
+                                f"(it has {found.st_nlink} links)")
+        return fd
+    except BaseException:
+        if fd != root:
+            os.close(fd)
+        raise
+
+
+def _read_beneath(root: int, path: str) -> bytes:
+    fd = _open_beneath(root, path)
+    with os.fdopen(fd, "rb") as f:
+        return f.read()
 
 
 def _reuse(request: dict) -> list[dict]:

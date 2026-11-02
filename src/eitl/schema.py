@@ -13,6 +13,9 @@ from dataclasses import dataclass
 from .canonical import digest, is_digest
 
 PATCH_KINDS = frozenset({"rules", "prompt", "code", "grader", "mapping", "narrative"})
+# What a triage route can call for. Only a ruling carries patches.
+ARTIFACTS = ("ruling", "answer_key_correction", "engineering_ticket", "tolerance")
+_SLUG = r"[a-z][a-z0-9_-]{0,62}"
 
 
 @dataclass(frozen=True)
@@ -23,12 +26,15 @@ class Profile:
     patch_allowlist: tuple[str, ...]  # path patterns, one glob per path segment
     invariants: tuple[str, ...] = ()  # named tests every check must pass
     evaluation: dict | None = None  # the evaluation policy (eitl.evidence.Policy)
+    triage: dict | None = None  # sessions: fields, verdict and cause vocabulary, routing
 
     def __post_init__(self):
-        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,62}", self.name):
+        if not re.fullmatch(_SLUG, self.name):
             raise ValueError("profile name must be a short lowercase slug")
         if not isinstance(self.version, int) or self.version < 1:
             raise ValueError("profile version must be a positive integer")
+        if self.triage is not None and (errors := triage_errors(self.triage)):
+            raise ValueError("triage: " + "; ".join(errors))
 
     @property
     def ref(self) -> dict:
@@ -44,6 +50,8 @@ class Profile:
             doc["invariants"] = list(self.invariants)
         if self.evaluation is not None:
             doc["evaluation"] = self.evaluation
+        if self.triage is not None:
+            doc["triage"] = self.triage
         return doc
 
     @classmethod
@@ -55,6 +63,7 @@ class Profile:
             tuple(doc["patch_allowlist"]),
             tuple(doc.get("invariants", ())),
             doc.get("evaluation"),
+            doc.get("triage"),
         )
 
     def allows_path(self, path: str) -> bool:
@@ -66,6 +75,40 @@ class Profile:
             ):
                 return True
         return False
+
+
+def triage_errors(triage) -> list[str]:
+    """The profile's triage section: the case fields a session may work, the
+    verdict and cause vocabulary, and routing rules from a classification to an
+    artifact. A rule names verdicts and, optionally, causes (absent: any cause)."""
+    slugs = lambda v: isinstance(v, list) and v != [] and all(  # noqa: E731
+        isinstance(x, str) and re.fullmatch(_SLUG, x) for x in v) and len(set(v)) == len(v)
+    if not isinstance(triage, dict) or set(triage) != {"fields", "verdicts", "causes", "routing"}:
+        return ["triage has exactly fields, verdicts, causes and routing"]
+    errors = [f"{k} must be distinct slugs" for k in ("fields", "verdicts", "causes") if not slugs(triage[k])]
+    rules = triage["routing"]
+    if errors or not isinstance(rules, list) or not rules:
+        return errors or ["routing needs at least one rule"]
+    for rule in rules:
+        if not isinstance(rule, dict) or not {"id", "verdicts", "artifact"} <= set(rule) <= {
+                "id", "verdicts", "causes", "artifact", "patch_kinds"}:
+            errors.append("a routing rule has id, verdicts, artifact and optionally causes, patch_kinds")
+            continue
+        if not (isinstance(rule["id"], str) and re.fullmatch(_SLUG, rule["id"])):
+            errors.append("a routing rule's id is a slug")
+        if not slugs(rule["verdicts"]) or not set(rule["verdicts"]) <= set(triage["verdicts"]):
+            errors.append(f"{rule['id']}: verdicts outside the vocabulary")
+        if "causes" in rule and (not slugs(rule["causes"]) or not set(rule["causes"]) <= set(triage["causes"])):
+            errors.append(f"{rule['id']}: causes outside the vocabulary")
+        if rule["artifact"] not in ARTIFACTS:
+            errors.append(f"{rule['id']}: unknown artifact")
+        kinds = rule.get("patch_kinds")
+        if (rule["artifact"] == "ruling") != (kinds is not None) or (
+                kinds is not None and (not slugs(kinds) or not set(kinds) <= PATCH_KINDS)):
+            errors.append(f"{rule['id']}: a ruling route names its patch kinds, and nothing else does")
+    if len({r.get("id") for r in rules if isinstance(r, dict)}) != len(rules):
+        errors.append("routing rule ids are unique")
+    return errors
 
 
 def _text(v):

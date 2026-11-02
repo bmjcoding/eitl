@@ -7,7 +7,8 @@ from eitl.canonical import canonical_json, digest
 from eitl.gates import NoEvidence
 from eitl.register import Refused, Register
 from eitl.schema import readiness_errors
-from helpers import IDENTITIES, PROFILE, content, drive, new_register, passing_report, ship, sign
+from helpers import IDENTITIES, PLUGINS, PROFILE, confirmed, content, create, drive, new_register, passing_report, \
+    rid, ship, sign
 
 
 def test_canonical_json_is_order_independent_and_refuses_floats():
@@ -22,11 +23,16 @@ def test_canonical_json_is_order_independent_and_refuses_floats():
               "expected_value_revisions", "conflict_review", "dry_runs", "evidence"],
 )
 def test_a_ruling_missing_any_required_field_cannot_leave_draft(reg, field):
-    incomplete = content()
+    incomplete = confirmed(reg, "ana", content())
     del incomplete[field]
+    if field in ("statement", "triggering_case", "triage", "patches"):  # what the yes binds is never missing
+        with pytest.raises(Refused, match="confirmation|no_patch"):
+            reg.create("refunds", incomplete, actor="ana")
+        return
     ruling = reg.create("refunds", incomplete, actor="ana")
     with pytest.raises(Refused, match="schema"):
-        sign(reg, ruling.id, "ana", "author", "approve")
+        reg.sign(ruling.id, subject_id=ruling.subject_id, capacity="author", decision="approve", actor="ana",
+                 request_id=rid())
     assert reg.get(ruling.id).state == "draft"
 
 
@@ -63,9 +69,9 @@ def test_readiness_enforces_profile_allowlist_scope_confirmation_and_dry_run(cha
 
 
 def test_with_no_evidence_source_nothing_leaves_draft():
-    reg = Register(":memory:", identities=IDENTITIES, gates=NoEvidence())
+    reg = Register(":memory:", identities=IDENTITIES, gates=NoEvidence(), plugins=PLUGINS)
     reg.add_profile(PROFILE, passing_report(PROFILE))
-    ruling = reg.create("refunds", content(), actor="ana")
+    ruling = create(reg, content())
     with pytest.raises(Refused, match="undecided"):
         sign(reg, ruling.id, "ana", "author", "approve")
 

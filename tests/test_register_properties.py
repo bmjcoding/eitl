@@ -18,7 +18,7 @@ from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
 from eitl import lifecycle
 from eitl.gates import Decision
 from eitl.register import Refused
-from helpers import SwitchGate, build, content, new_register, ship
+from helpers import SwitchGate, build, confirmed, content, create, new_register, ship
 
 LC = lifecycle.load()
 ACTORS = st.sampled_from(["ana", "ben", "lee", "eng", "bot", "out", "ana@sso", "nobody"])
@@ -49,30 +49,35 @@ class RegisterMachine(RuleBasedStateMachine):
         except Refused:
             assert self._counts() == before, "a refused command wrote something"
 
+    def _confirmed(self, actor, body):
+        """The body on the actor's own confirmation, when they can give one."""
+        try:
+            return confirmed(self.reg, actor, body)
+        except Refused:
+            return body  # not an expert here: the command itself must refuse
+
     @rule(target=rulings, actor=ACTORS)
     def create(self, actor):
         try:
-            return self.reg.create("refunds", content(), actor=actor).id
+            return create(self.reg, content(), actor=actor).id
         except Refused:
-            return self.reg.create("refunds", content(), actor="ana").id
+            return create(self.reg, content(), actor="ana").id
 
     @rule(target=rulings, old=rulings)
     def create_superseding(self, old):
-        return self.reg.create(
-            "refunds", content(statement="This replaces an earlier ruling.", supersedes=old),
-            actor="ana").id
+        return create(self.reg, content(statement="This replaces an earlier ruling.", supersedes=old)).id
 
     @rule(ruling=rulings, actor=ACTORS, variant=st.integers(0, 2))
     def edit(self, ruling, actor, variant):
-        self._try(lambda: self.reg.edit(
-            ruling, content(statement=f"Statement {variant}."), actor=actor))
+        body = self._confirmed(actor, content(statement=f"Statement {variant}."))
+        self._try(lambda: self.reg.edit(ruling, body, actor=actor))
 
     @rule(ruling=rulings, actor=ACTORS, variant=st.integers(0, 2), stale=st.booleans())
     def revise(self, ruling, actor, variant, stale):
         subject = "sha256:" + "0" * 64 if stale else self.reg.get(ruling).subject_id
+        body = self._confirmed(actor, content(statement=f"Revision {variant}."))
         self._try(lambda: self.reg.revise(
-            ruling, content(statement=f"Revision {variant}."), subject_id=subject,
-            actor=actor, request_id=str(uuid.uuid4())))
+            ruling, body, subject_id=subject, actor=actor, request_id=str(uuid.uuid4())))
 
     @rule(
         ruling=rulings,

@@ -12,9 +12,7 @@ from eitl.register import _KEYS, Refused
 from eitl.schema import subject_manifest
 from helpers import build, drive, new_register, rid, sign
 
-TABLES = ("meta", "lifecycle_edges", "command_edges", "profiles", "subjects", "rulings",
-          "versions", "transitions", "signatures", "releases", "records", "decisions", "effects",
-          "effect_events", "receipts", "reservations")
+TABLES = tuple(_KEYS)  # every table the register has, sessions and turns included
 
 
 @pytest.fixture
@@ -92,20 +90,20 @@ def test_a_version_cannot_borrow_another_rulings_subject(tmp_path):
     mine, theirs = drive(reg, "draft"), drive(reg, "draft")
     other = reg.get(theirs)
     with pytest.raises(sqlite3.DatabaseError):
-        reg._db.execute("INSERT INTO versions VALUES (?, 2, 'ana', ?, ?, 'now')",
-                        (mine, canonical_json(other.content).decode(), other.subject_id))
+        reg._db.execute("INSERT INTO versions VALUES (?, ?, 'ana', ?, ?, 'now')",
+                        (mine, reg.get(mine).version + 1, canonical_json(other.content).decode(), other.subject_id))
 
 
 def test_content_that_does_not_match_its_subject_fails_closed_on_read_and_sign(tmp_path):
     reg = new_register(tmp_path / "r.sqlite3")
     ruling_id = drive(reg, "draft")
     old = reg.get(ruling_id)
-    signed_content = old.content | {"statement": "What the subject says."}
-    stored_content = old.content | {"statement": "What is actually stored."}
-    manifest = subject_manifest(ruling_id, 2, old.author, old.profile, signed_content)
+    signed_content = old.content | {"dry_runs": ["what the subject says"]}
+    stored_content = old.content | {"dry_runs": ["what is actually stored"]}
+    manifest = subject_manifest(ruling_id, old.version + 1, old.author, old.profile, signed_content)
     reg._db.execute("INSERT INTO subjects VALUES (?, ?)",
                     (digest(manifest), canonical_json(manifest).decode()))
-    reg._db.execute("INSERT INTO versions VALUES (?, 2, ?, ?, ?, 'now')",
+    reg._db.execute(f"INSERT INTO versions VALUES (?, {old.version + 1}, ?, ?, ?, 'now')",
                     (ruling_id, old.author, canonical_json(stored_content).decode(),
                      digest(manifest)))
     with pytest.raises(Refused, match="corrupt_register"):
@@ -161,11 +159,11 @@ def test_a_manifest_whose_readable_fields_differ_from_the_content_is_refused(tmp
     reg = new_register(tmp_path / "r.sqlite3")
     ruling_id = drive(reg, "draft")
     old = reg.get(ruling_id)
-    content = old.content | {"statement": "Changed stored content."}
-    manifest = subject_manifest(ruling_id, 2, old.author, old.profile, content) | {field: value}
+    content = old.content | {"dry_runs": ["changed stored content"]}
+    manifest = subject_manifest(ruling_id, old.version + 1, old.author, old.profile, content) | {field: value}
     reg._db.execute("INSERT INTO subjects VALUES (?, ?)",
                     (digest(manifest), canonical_json(manifest).decode()))
-    reg._db.execute("INSERT INTO versions VALUES (?, 2, ?, ?, ?, 'now')",
+    reg._db.execute(f"INSERT INTO versions VALUES (?, {old.version + 1}, ?, ?, ?, 'now')",
                     (ruling_id, old.author, canonical_json(content).decode(), digest(manifest)))
     for read in (lambda: reg.get(ruling_id), lambda: reg.subject(ruling_id)):
         with pytest.raises(Refused, match="corrupt_register"):

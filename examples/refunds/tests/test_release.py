@@ -251,8 +251,10 @@ def test_a_builder_cannot_claim_what_its_commit_is(tmp_path):
     shop = Shop(make_world(tmp_path, members=MEMBERS), shipping=ClaimsATip)
     old_main = shop.base()
     add_case(shop, "case_050")
-    validated_ruling(shop, base=old_main)
+    # The build's walk refuses it wherever the walk first runs: here, when the
+    # author's session derives its candidate base.
     with pytest.raises(Refused, match="a builder names a commit, nothing more"):
+        validated_ruling(shop, base=old_main)
         shop.reg.build_release_candidate("refunds", "2026-W45", actor="bot")
 
 
