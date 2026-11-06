@@ -37,14 +37,16 @@ from .evidence import (
     REGRESSION,
     Policy,
     arm_results,
+    bound_arm,
     classify_plan,
     comparison_base,
+    moved_outcomes,
     record_id_ok,
     value_report,
 )
 from .evidence import record as make_record
-from .gates import FULL_RUN, EvidenceGate
-from .git import MAIN, branch, pull
+from .gates import ENGINEERING, FULL_RUN, EvidenceGate
+from .git import MAIN, RevertConflict, branch, pull
 from .identity import (
     AUDIT,
     DEVELOPMENT_SIGNING,
@@ -103,6 +105,23 @@ SIGNED = {
     "lead_return": (("return",), ("lead",), 1),
     "expedite": (("expedite",), ("author", "validator"), 2),
 }
+# Decision 42: which rows count as an approval. kind -> capacity -> (roles that
+# may hold it, decisions it gives). `ruling` is the signatures table; the rest are
+# decisions. Register._verify applies this, and nothing else decides it.
+APPROVALS = {
+    "ruling": {"author": (EXPERTS, ("approve", "expedite")),
+               "validator": (EXPERTS, ("approve", "reject", "revise", "expedite")),
+               "lead": (("expert_lead",), ("approve", "return"))},
+    "golden_founding": {"expert": (EXPERTS, ("approve",)), "lead": (("expert_lead",), ("approve",))},
+    "golden_change": {"proposer": (EXPERTS, ("approve",)), "validator": (EXPERTS, ("approve",))},
+    "revision_signature": {"author": (EXPERTS, ("approve",)), "validator": (EXPERTS, ("approve",))},
+    "engineering_signoff": {"lead": (("expert_lead",), ("approve",))},
+    "release_review": {"lead": (("expert_lead",), ("approve",))},
+    "tripwire_clearance": {"lead": (("expert_lead",), ("clear",))},
+    # A tolerance, an engineering ticket or a correction outside the golden set: its
+    # author's own signature (a golden correction's is its revision signature).
+    "artifact_signature": {"author": (EXPERTS, ("answer_key_correction", "engineering_ticket", "tolerance"))},
+}
 # A validator response other than approval ends a round without agreement.
 # The second such round ends in a dispute; a third round is never opened.
 ROUND_LIMIT = 2
@@ -153,12 +172,17 @@ _KEYS = {
 # only by record_revision, after both signatures.
 EVIDENCE_KINDS = ("check", "operation", "grading", "baseline", "candidate", "evaluation",
                   "noise_floor", "reviewer", "reviewer_qualification", "revision_manifest",
-                  "patch_set", "golden", "release_run", "value_report")
+                  "patch_set", "golden", "release_run", "value_report", "engineering_run")
+# What a session's triage creates when it doesn't route to a ruling.
+TRIAGE_ARTIFACTS = ("answer_key_correction", "engineering_ticket", "tolerance")
 # Recorded only by the register's own commands.
-_COMMAND_KINDS = ("revision", "golden_change", "invariant_proposal", "conformance", "staleness_queue")
+_COMMAND_KINDS = ("revision", "golden_change", "invariant_proposal", "conformance", "staleness_queue",
+                  "engineering_patch", "engineering_move", *TRIAGE_ARTIFACTS)
+ENGINEERING_KINDS = ("model_swap", "dependency_bump", "refactor")
 _RECORD_KINDS = ", ".join(f"'{k}'" for k in (*EVIDENCE_KINDS, *_COMMAND_KINDS))
 DECISION_KINDS = ("revision_signature", "adjudication", "tripwire_clearance", "golden_founding",
-                  "golden_change", "invariant_decision", "release_review", "field_verdict")
+                  "golden_change", "invariant_decision", "release_review", "field_verdict",
+                  "engineering_signoff", "engineering_queue", "artifact_signature")
 # A grade from the host review tool; every other decision is a signature, which
 # needs an identity that may sign (a fresh step-up, with sign-in).
 UNSIGNED_DECISIONS = ("field_verdict",)
@@ -177,6 +201,21 @@ _TRIAGE = ("(SELECT body FROM turns WHERE session_id = NEW.session_id AND kind =
            "ORDER BY n DESC LIMIT 1)")
 _ROUTE = f"json_extract({_TRIAGE}, '$.triage.resolved_route')"
 _RULING_ROUTE = f"COALESCE({_ROUTE}, '') LIKE 'ruling:%'"
+# The fields every triage artifact records, besides its record id and kind; an
+# answer key correction adds whether the case is golden, the expected answer it
+# gives and the revision it replaces.
+_ARTIFACT_FIELDS = ("profile", "profile_version", "session", "case_id", "field", "run", "statement", "triage",
+                    "confirmation_turn", "author")
+_CORRECTION_FIELDS = ("golden", "expected", "old")
+# Each artifact field's JSON type, for the database's shape check.
+_ARTIFACT_TYPES = {"id": "'text'", "kind": "'text'", "profile": "'text'", "profile_version": "'integer'",
+                   "session": "'text'", "case_id": "'text'", "field": "'text'", "run": "'text'",
+                   "statement": "'text'", "triage": "'object'", "confirmation_turn": "'text'", "author": "'text'",
+                   "golden": "'true', 'false'", "expected": "'object'", "old": "'object', 'null'"}
+_ENGINEERING_FIELDS = ("id", "kind", "profile", "profile_version", "opened", "opened_by", "change", "summary",
+                       "patches")
+_EP_PROFILE = ("(SELECT document FROM profiles WHERE name = json_extract(NEW.body, '$.profile') "
+               "AND version = json_extract(NEW.body, '$.profile_version'))")
 _LAST = ("(SELECT max(n) FROM turns WHERE session_id = NEW.session_id AND kind = '{}')")
 
 
@@ -232,11 +271,14 @@ _SCHEMA = (
          kind TEXT NOT NULL CHECK (kind IN ({_RECORD_KINDS})), body TEXT NOT NULL)""",
     # People's decisions about evidence: signing a proposed expected-value
     # revision, adjudicating a cannot-judge label, clearing a tripped tripwire.
+    # A signed one keeps the signing boundary's audit record (authentication) and
+    # the roles the decider was checked against (roles), as a signature does.
     f"""CREATE TABLE decisions (
          seq INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL UNIQUE,
          kind TEXT NOT NULL CHECK (kind IN ({", ".join(f"'{k}'" for k in DECISION_KINDS)})),
          ref TEXT NOT NULL, person TEXT NOT NULL, capacity TEXT NOT NULL,
-         decision TEXT NOT NULL, reason TEXT NOT NULL, at TEXT NOT NULL, authentication TEXT)""",
+         decision TEXT NOT NULL, reason TEXT NOT NULL, at TEXT NOT NULL, authentication TEXT,
+         roles TEXT)""",
     # Sessions: one case, one field, one expert, and its turns in order. The base
     # is the candidate base the session was opened on; turn 1 is the start trace.
     """CREATE TABLE sessions (
@@ -333,7 +375,8 @@ _SCHEMA = (
           AND EXISTS (SELECT 1 FROM json_each(p.document, '$.triage.causes') WHERE value = NEW.cause))
         BEGIN SELECT RAISE(ABORT, 'a route for a classification outside the vocabulary'); END""",
     # Turns come in order, from whoever may add that kind. A restatement needs a
-    # triage resolved to a ruling; a confirmation is a yes to the latest
+    # resolved triage (what will be recorded: a ruling, or another artifact), and
+    # a draft patch one resolved to a ruling; a confirmation is a yes to the latest
     # restatement, made after the triage in force (triage < restatement <
     # confirmation); a draft patch comes only after that yes, before anything
     # changes it, and only of the confirmed route's patch kinds.
@@ -342,7 +385,8 @@ _SCHEMA = (
           OR NEW.n IS NOT COALESCE((SELECT max(n) FROM turns WHERE session_id = NEW.session_id), 0) + 1
           OR (NEW.n = 1) IS NOT (NEW.kind = 'start')
           OR (NEW.role, NEW.kind) NOT IN (VALUES {", ".join(f"('{r}', '{k}')" for r, k in TURNS)})
-          OR (NEW.kind IN ('restatement', 'draft', 'confirmation') AND NOT {_RULING_ROUTE})
+          OR (NEW.kind = 'draft' AND NOT {_RULING_ROUTE})
+          OR (NEW.kind IN ('restatement', 'confirmation') AND {_ROUTE} IS NULL)
           OR (NEW.kind = 'confirmation' AND (
                 json_extract(NEW.body, '$.triage') IS NOT json_extract({_TRIAGE}, '$.triage')
              OR json_extract(NEW.body, '$.restatement') IS NOT {_LAST.format("restatement")}
@@ -380,19 +424,22 @@ _SCHEMA = (
               AND NEW.signer = {_AUTHOR})
           OR (NEW.decision = 'approve' AND NEW.capacity = 'author' AND NEW.signer IS NOT {_AUTHOR})
         BEGIN SELECT RAISE(ABORT, 'a signature binds the current subject'); END""",
-    # A revision manifest is signed for exactly one regression labelled intended:
-    # first by the ruling's author, then once by a different person as validator.
+    # A revision manifest is signed for exactly one regression labelled intended,
+    # or one golden answer key correction: first by the ruling's (or the
+    # correction's) author, then by a different person as validator (once each,
+    # counted by _verify).
     f"""CREATE TRIGGER revision_signatures_one_intended_regression BEFORE INSERT ON decisions
         WHEN NEW.kind = 'revision_signature' AND (
              {_MANIFEST} IS NULL
-          OR json_extract({_MANIFEST}, '$.label') IS NOT 'intended'
+          OR COALESCE(json_extract({_MANIFEST}, '$.label'), '') NOT IN ('intended', 'correction')
           OR json_array_length({_MANIFEST}, '$.regressions') IS NOT 1
           OR NEW.capacity NOT IN ('author', 'validator') OR NEW.decision <> 'approve'
-          OR EXISTS (SELECT 1 FROM decisions d WHERE d.kind = 'revision_signature'
-                     AND d.ref = NEW.ref AND (d.capacity = NEW.capacity OR d.person = NEW.person))
-          OR (NEW.capacity = 'author' AND NEW.person IS NOT (
+          OR (NEW.capacity = 'author' AND json_extract({_MANIFEST}, '$.label') = 'intended' AND NEW.person IS NOT (
                 SELECT author FROM versions WHERE ruling_id = json_extract({_MANIFEST}, '$.ruling_id')
                 ORDER BY version DESC LIMIT 1))
+          OR (NEW.capacity = 'author' AND json_extract({_MANIFEST}, '$.label') = 'correction' AND NEW.person IS NOT (
+                SELECT json_extract(body, '$.author') FROM records WHERE kind = 'answer_key_correction'
+                AND id = json_extract({_MANIFEST}, '$.correction_id') AND json_extract(body, '$.golden') = 1))
           OR (NEW.capacity = 'validator' AND NOT EXISTS (SELECT 1 FROM decisions d
                 WHERE d.kind = 'revision_signature' AND d.ref = NEW.ref AND d.capacity = 'author')))
         BEGIN SELECT RAISE(ABORT, 'one intended regression, signed by its author then a validator'); END""",
@@ -401,17 +448,15 @@ _SCHEMA = (
         WHEN NEW.kind = 'adjudication' AND (NEW.decision NOT IN ('intended', 'real')
           OR EXISTS (SELECT 1 FROM decisions d WHERE d.kind = 'adjudication' AND d.ref = NEW.ref))
         BEGIN SELECT RAISE(ABORT, 'only a cannot-judge label is adjudicated, once'); END""",
-    # Founding adoption: each person signs a founding membership once.
-    """CREATE TRIGGER golden_founding_once_per_person BEFORE INSERT ON decisions
-        WHEN NEW.kind = 'golden_founding' AND (NEW.capacity NOT IN ('expert', 'lead')
-          OR EXISTS (SELECT 1 FROM decisions d WHERE d.kind = 'golden_founding' AND d.ref = NEW.ref
-                     AND d.person = NEW.person))
-        BEGIN SELECT RAISE(ABORT, 'each person signs a founding membership once'); END""",
-    # A membership change: proposed by one person, then validated by a different one.
+    # Approval rows' shape, for any writer. Who counts, once, and in what order is
+    # decided where rows are read (Register._verify, decision 42): a row is never an
+    # approval by existing, so no trigger lets one row keep a real signer out.
+    """CREATE TRIGGER golden_founding_capacities BEFORE INSERT ON decisions
+        WHEN NEW.kind = 'golden_founding' AND NEW.capacity NOT IN ('expert', 'lead')
+        BEGIN SELECT RAISE(ABORT, 'a founding signature is an expert''s or the lead''s'); END""",
+    # A membership change: proposed, then validated (by a different person: _verify).
     """CREATE TRIGGER golden_changes_need_two_people BEFORE INSERT ON decisions
         WHEN NEW.kind = 'golden_change' AND (NEW.capacity NOT IN ('proposer', 'validator')
-          OR EXISTS (SELECT 1 FROM decisions d WHERE d.kind = 'golden_change' AND d.ref = NEW.ref
-                     AND (d.capacity = NEW.capacity OR d.person = NEW.person))
           OR (NEW.capacity = 'validator' AND NOT EXISTS (SELECT 1 FROM decisions d
                 WHERE d.kind = 'golden_change' AND d.ref = NEW.ref AND d.capacity = 'proposer')))
         BEGIN SELECT RAISE(ABORT, 'a golden change is proposed by one person and validated by another'); END""",
@@ -421,6 +466,93 @@ _SCHEMA = (
           OR NEW.capacity <> 'lead'
           OR EXISTS (SELECT 1 FROM decisions d WHERE d.kind = 'invariant_decision' AND d.ref = NEW.ref))
         BEGIN SELECT RAISE(ABORT, 'the lead decides an invariant proposal once'); END""",
+    # A sign-off's shape: one moved case's manifest, in the lead's capacity, never by
+    # the patch's opener. A row is never authority by existing: whoever reads one
+    # counts it only through the verifier (Register._signed_off, _verify: the signing
+    # boundary's record, the signer's role), and only a valid sign-off makes another "twice".
+    """CREATE TRIGGER engineering_signoffs_one_case_by_the_lead BEFORE INSERT ON decisions
+        WHEN NEW.kind = 'engineering_signoff' AND (
+             NOT EXISTS (SELECT 1 FROM records m JOIN records p ON p.kind = 'engineering_patch'
+                 AND p.id = json_extract(m.body, '$.patch_id')
+               WHERE m.id = NEW.ref AND m.kind = 'engineering_move' AND json_type(m.body, '$.case_id') = 'text'
+                 AND json_extract(p.body, '$.opened_by') IS NOT NEW.person)
+          OR NEW.capacity <> 'lead' OR NEW.decision <> 'approve')
+        BEGIN SELECT RAISE(ABORT, 'the expert lead signs off one moved case at a time, not their own patch'); END""",
+    # An engineering patch record is code inside its profile's engineering allowlist:
+    # exactly its fields, a registered profile, at least one patch, each of kind
+    # code, never under config/eitl/ or matching the experts' allowlist, and matching
+    # the engineering allowlist. GLOB lets `*` cross a `/`, so this is looser than
+    # the profile's per-segment match for the allowlist and stricter for the experts';
+    # the register's own check (_engineering_problems), asked at queue, build and
+    # merge, is exact, and also checks the opener's role, which SQL can't see.
+    f"""CREATE TRIGGER engineering_patches_are_code_inside_their_allowlist BEFORE INSERT ON records
+        WHEN NEW.kind = 'engineering_patch' AND (
+             (SELECT count(*) FROM json_each(NEW.body) WHERE key IN {_ENGINEERING_FIELDS}) <> {len(_ENGINEERING_FIELDS)}
+          OR (SELECT count(*) FROM json_each(NEW.body)) <> {len(_ENGINEERING_FIELDS)}
+          OR {_EP_PROFILE} IS NULL
+          OR COALESCE(json_array_length(NEW.body, '$.patches'), 0) = 0
+          OR EXISTS (SELECT 1 FROM json_each(NEW.body, '$.patches') p
+               WHERE json_extract(p.value, '$.kind') IS NOT 'code'
+                  OR json_type(p.value, '$.path') IS NOT 'text'
+                  OR json_extract(p.value, '$.path') LIKE 'config/eitl/%'
+                  OR EXISTS (SELECT 1 FROM json_each({_EP_PROFILE}, '$.patch_allowlist') a
+                             WHERE json_extract(p.value, '$.path') GLOB a.value)
+                  OR NOT EXISTS (SELECT 1 FROM json_each({_EP_PROFILE}, '$.engineering_allowlist') a
+                                 WHERE json_extract(p.value, '$.path') GLOB a.value)))
+        BEGIN SELECT RAISE(ABORT, 'an engineering patch is code inside its engineering allowlist'); END""",
+    # An engineering patch is queued by engineering with one of its own full runs.
+    """CREATE TRIGGER engineering_queue_names_a_run BEFORE INSERT ON decisions
+        WHEN NEW.kind = 'engineering_queue' AND (NEW.capacity <> 'engineer'
+          OR NOT EXISTS (SELECT 1 FROM records r WHERE r.id = NEW.ref AND r.kind = 'engineering_run'))
+        BEGIN SELECT RAISE(ABORT, 'engineering queues a patch with one of its full runs'); END""",
+    # A tolerance, a ticket or a correction outside the golden set is signed by its
+    # author, naming what it is; a golden correction's author signs its revision.
+    f"""CREATE TRIGGER artifact_signatures_by_their_author BEFORE INSERT ON decisions
+        WHEN NEW.kind = 'artifact_signature' AND (NEW.capacity <> 'author'
+          OR NOT EXISTS (SELECT 1 FROM records r WHERE r.id = NEW.ref AND r.kind = NEW.decision
+               AND r.kind IN ({", ".join(f"'{k}'" for k in TRIAGE_ARTIFACTS)})
+               AND json_extract(r.body, '$.author') = NEW.person
+               AND COALESCE(json_extract(r.body, '$.golden'), 0) = 0))
+        BEGIN SELECT RAISE(ABORT, 'an artifact is signed by its author'); END""",
+    # A triage artifact (an answer key correction, an engineering ticket, a recorded
+    # tolerance) stands on its author's current confirmation, in their own session,
+    # of exactly its statement and triage, resolved to exactly this artifact; it
+    # holds exactly its fields, each of its type (so no patch rides along), a golden
+    # correction an old revision and every correction a complete expected answer in
+    # the profile's graded fields; one per confirmation.
+    f"""CREATE TRIGGER artifacts_stand_on_a_confirmation BEFORE INSERT ON records
+        WHEN NEW.kind IN ({", ".join(f"'{k}'" for k in TRIAGE_ARTIFACTS)}) AND (
+             (SELECT count(*) FROM json_each(NEW.body)) <> 2 + {len(_ARTIFACT_FIELDS)}
+               + (NEW.kind = 'answer_key_correction') * {len(_CORRECTION_FIELDS)}
+          OR EXISTS (SELECT 1 FROM json_each(NEW.body) f WHERE CASE f.key {" ".join(
+                f"WHEN '{k}' THEN f.type NOT IN ({t})" for k, t in _ARTIFACT_TYPES.items())} ELSE 1 END
+                OR (f.key IN {_CORRECTION_FIELDS} AND NEW.kind <> 'answer_key_correction'))
+          OR (NEW.kind = 'answer_key_correction' AND (
+                json_extract(NEW.body, '$.golden') = 1 AND json_type(NEW.body, '$.old') IS NOT 'object'
+             OR EXISTS (SELECT 1 FROM json_each(NEW.body, '$.expected') e WHERE e.type <> 'text' OR e.value = ''
+                        OR e.key NOT IN (SELECT value FROM profiles p, json_each(p.document, '$.triage.fields')
+                                         WHERE p.name = json_extract(NEW.body, '$.profile')
+                                           AND p.version = json_extract(NEW.body, '$.profile_version')))
+             OR (SELECT count(*) FROM json_each(NEW.body, '$.expected')) IS NOT (
+                  SELECT count(*) FROM profiles p, json_each(p.document, '$.triage.fields')
+                  WHERE p.name = json_extract(NEW.body, '$.profile')
+                    AND p.version = json_extract(NEW.body, '$.profile_version'))))
+          OR NOT EXISTS (SELECT 1 FROM turns t JOIN sessions s ON s.id = t.session_id
+               WHERE s.id = json_extract(NEW.body, '$.session')
+                 AND s.id || '/' || t.n = json_extract(NEW.body, '$.confirmation_turn') AND t.kind = 'confirmation'
+                 AND s.expert = json_extract(NEW.body, '$.author')
+                 AND s.profile = json_extract(NEW.body, '$.profile')
+                 AND s.profile_version = json_extract(NEW.body, '$.profile_version')
+                 AND s.case_id = json_extract(NEW.body, '$.case_id') AND s.field = json_extract(NEW.body, '$.field')
+                 AND s.run = json_extract(NEW.body, '$.run')
+                 AND json_extract(t.body, '$.statement') = json_extract(NEW.body, '$.statement')
+                 AND json_extract(t.body, '$.triage') = json_extract(NEW.body, '$.triage')
+                 AND json_extract(t.body, '$.triage.resolved_route') = NEW.kind
+                 AND NOT EXISTS (SELECT 1 FROM turns x WHERE x.session_id = s.id AND x.n > t.n
+                                 AND x.kind IN ('triage', 'restatement', 'confirmation')))
+          OR EXISTS (SELECT 1 FROM records r WHERE r.kind = NEW.kind
+                     AND json_extract(r.body, '$.confirmation_turn') = json_extract(NEW.body, '$.confirmation_turn')))
+        BEGIN SELECT RAISE(ABORT, 'a triage artifact stands on its author''s current confirmation of its route'); END""",
     # No row is ever replaced: an insert that collides with any key is refused
     # before INSERT OR REPLACE could delete the existing row.
     *(
@@ -1009,14 +1141,13 @@ class Register:
         return self._events(profile, "main")
 
     def commit_of(self, ruling_id: str) -> str:
-        """The commit that carries a merged ruling on main."""
-        ruling = self.get(ruling_id)
-        for event in self.main_events(ruling.profile["name"]):
+        """The commit that carries a merged ruling (or another shipped item) on main."""
+        profile = self._item_profile(ruling_id)
+        for event in self.main_events(profile):
             if event["cause"] == f"expedite:{ruling_id}":
                 return event["head"]["commit"]
-        for (period,) in self._db.execute("SELECT DISTINCT period FROM releases WHERE profile = ? AND "
-                                          "period <> 'main'", (ruling.profile["name"],)).fetchall():
-            rc = self.release_candidate(ruling.profile["name"], period)
+        for period in self._periods(profile):
+            rc = self.release_candidate(profile, period)
             for item in rc.items if rc.merged else ():
                 if item["id"] == ruling_id:
                     return item["commit"]
@@ -1033,16 +1164,23 @@ class Register:
                                 any(e["event"] == "merged" for e in events))
 
     def release_queue(self, profile: str) -> list[tuple[str, object]]:
-        """What the next cutoff stacks, in approval order: validated rulings and
-        approved membership changes not shipped, withdrawn or in an open candidate."""
+        """What the next cutoff stacks, in approval order: validated rulings, approved
+        membership changes and golden answer key corrections, and queued engineering
+        patches, not shipped, withdrawn or in an open candidate."""
         queue = []
         for ruling in self.rulings(profile, "validated"):
             at = next(t.at for t in reversed(ruling.history)
                       if t.to_state == "validated" and t.from_state != "validated")
             queue.append((at, ruling.id, "ruling", ruling))
         for change in self.golden_changes(profile):
-            if change["status"] == "approved":
+            if change["status"] == "approved" and change["op"] != "join":  # a join rides in its ruling's commit
                 queue.append((change["approved_at"], change["id"], "golden_change", change))
+        for patch in self.engineering_patches(profile):
+            if patch["status"] == "queued":
+                queue.append((patch["queued_at"], patch["id"], "engineering_patch", patch))
+        for correction in self.answer_key_corrections(profile):
+            if correction["status"] == "approved":
+                queue.append((correction["approved_at"], correction["id"], "answer_key_correction", correction))
         return [(kind, item) for _, _, kind, item in sorted(queue, key=lambda q: q[:2])]
 
     def build_release_candidate(self, profile: str, period: str, *, actor: str) -> ReleaseCandidate:
@@ -1083,18 +1221,35 @@ class Register:
             return self._release_base(profile)
 
     def _release_base(self, profile: str) -> dict:
-        """Derived by the build's own walk, rolled back to a savepoint."""
+        head = self._release_tip(profile)
+        return {"commit": head["commit"], "ref": head["ref"], "membership": self._membership(head)["membership"]}
+
+    def _release_tip(self, profile: str, without: str | None = None) -> dict:
+        """The release base as a tip ({commit, ref, membership record id}), derived
+        by the build's own walk (leaving out `without`), rolled back to a savepoint;
+        the memberships and joins it derived are kept."""
         self._db.execute("SAVEPOINT release_base")
         try:
+            before = self._db.execute("SELECT COALESCE(max(seq), 0) FROM records").fetchone()[0]
             rc = self._open(profile)
             start = rc.head if rc else self._observe(profile)
-            items, _ = self._stack(profile, Identity("platform", frozenset({"platform"})), start)
+            items, _ = self._stack(profile, Identity("platform", frozenset({"platform"})), start, without)
             head = items[-1] if items else start
-            return {"commit": head["commit"], "ref": head["ref"],
-                    "membership": self._membership(head)["membership"]}
+            derived = [json.loads(b) for (b,) in self._db.execute(
+                "SELECT body FROM records WHERE seq > ? AND kind IN ('golden', 'golden_change') ORDER BY seq",
+                (before,)).fetchall()]
         finally:
             self._db.execute("ROLLBACK TO release_base")
             self._db.execute("RELEASE release_base")
+        # Kept: the memberships the walk derived, and the joins its rulings make. A join
+        # governs only while its ruling stands approved (_golden_change), so keeping it
+        # outside the preview grants nothing a ruling that stops standing still holds.
+        self.ledger.put_records(derived)
+        return {k: head[k] for k in ("commit", "ref", "membership")}
+
+    def _periods(self, profile: str) -> list[str]:
+        return [p for (p,) in self._db.execute("SELECT DISTINCT period FROM releases WHERE profile = ? "
+                                               "AND period <> 'main' ORDER BY period", (profile,)).fetchall()]
 
     def open_release(self, profile: str) -> ReleaseCandidate | None:
         """The candidate built and not yet merged, if there is one."""
@@ -1102,20 +1257,45 @@ class Register:
             return self._open(profile)
 
     def _open(self, profile: str) -> ReleaseCandidate | None:
-        for (period,) in self._db.execute("SELECT DISTINCT period FROM releases WHERE profile = ? "
-                                          "AND period <> 'main'", (profile,)).fetchall():
+        for period in self._periods(profile):
             rc = self.release_candidate(profile, period)
             if rc.items and not rc.merged:
                 return rc
         return None
 
-    def _stack(self, profile, who, main):
+    def _stack(self, profile, who, main, without: str | None = None):
         """The build's walk: from main, every queued item whose base is the tip below it."""
         current, items, skipped = main, [], []
         for ruling in self.rulings(profile, "disputed"):
             skipped.append((ruling.id, "open dispute"))
         for kind, item in self.release_queue(profile):
-            if kind == "ruling":
+            if kind == "ruling" and (unverified := self._ruling_unverified(item)):
+                skipped.append((item.id, "; ".join(unverified)))
+                continue
+            if kind == "engineering_patch":
+                if item["id"] == without:
+                    continue
+                run = self.record(item["run_id"], "engineering_run")
+                if blockers := self._engineering_blockers(item, run, current):  # its base, its gate, the lead
+                    skipped.append((item["id"], "; ".join(blockers)))
+                    continue
+                built = self._built(profile, {"kind": kind, "id": item["id"]}, current)
+                candidate = self.record(run["candidate_check_id"], "check") or {}
+                if built["ref"] != candidate.get("candidate_ref") or (
+                        self._membership(built)["digest"] != self._membership(current)["digest"]):
+                    raise Refused("builder", "an engineering patch's commit is exactly the tree its full run ran")
+                items.append({"id": item["id"], "kind": kind, "subject_id": run["id"], "queued": item["queued"],
+                              **built})
+            elif kind == "answer_key_correction":
+                try:
+                    built = self._built(profile, {"kind": kind, "id": item["id"]}, current)
+                except PluginRefused as refused:  # the key moved since it was signed, say
+                    skipped.append((item["id"], f"the target refused the revision: {refused.code}"))
+                    continue
+                if self._membership(built)["digest"] != self._membership(current)["digest"]:
+                    raise Refused("builder", "an answer key correction's commit doesn't change the membership")
+                items.append({"id": item["id"], "kind": kind, "subject_id": item["manifest_id"], **built})
+            elif kind == "ruling":
                 manifest = self._manifest(item)
                 if manifest["base_commit"] != current["ref"]:
                     skipped.append((item.id, "its evidence base is not the release base; "
@@ -1157,11 +1337,12 @@ class Register:
         """Engineering drops one commit with a reason. Everything stacked above it
         was built on it, so it leaves the candidate too: rulings return to draft
         (their base changed, which needs new evidence and fresh approval);
-        membership changes return to the queue. The head is the commit below. Not
-        while a move of the branch is in flight: it carries the head it read."""
+        membership changes and answer key corrections are withdrawn; engineering
+        patches go back to engineering, to run and queue again. The head is the
+        commit below. Not while a move of the branch is in flight: it carries the
+        head it read."""
         with self._tx():
-            change = self.record(item_id, "golden_change")
-            profile = change["profile"] if change else self.get(item_id).profile["name"]
+            profile = self._item_profile(item_id)
             rc = self._open(profile)
             if rc is None or item_id not in rc.included:
                 raise Refused("not_in_candidate", f"{item_id} is not in an open release candidate")
@@ -1240,17 +1421,25 @@ class Register:
             result = self._gates.evaluate(FULL_RUN, run, self)
             if not result.passed:
                 raise Refused("gate", f"release run {result.decision}: " + "; ".join(result.reasons))
-            if not self._db.execute("SELECT 1 FROM decisions WHERE kind = 'release_review' AND ref = ?",
-                                    (manifest,)).fetchone():
+            if not self._approvals("release_review", manifest, profile):
                 raise Refused("review", "the final release review must bind this head, its subjects, "
                                         "evidence and value report")
-            for item in rc.items:
+            for below, item in zip((rc.main, *rc.items), rc.items, strict=False):
                 if item["kind"] == "ruling":
                     ruling = self.get(item["id"])
                     if ruling.state != "in_release_candidate" or ruling.subject_id != item["subject_id"]:
                         raise Refused("stale_subject", f"{ruling.id} changed since it was built: drop it")
+                    if unverified := self._ruling_unverified(ruling):
+                        raise Refused("unverified", "; ".join(unverified))
                     self._gate("merge", ruling)
                     self._ship(ruling, who, "merge", "engineering merged the candidate")
+                elif item["kind"] == "engineering_patch":  # never without the lead on every moved case
+                    patch = self.engineering_patch(item["id"])
+                    run = self.record(item["subject_id"], "engineering_run")
+                    if patch["queued"] != item["queued"]:
+                        raise Refused("engineering", f"{item['id']} was queued again since it was built: drop it")
+                    if blockers := self._engineering_blockers(patch, run, below):
+                        raise Refused("engineering", f"{item['id']}: " + "; ".join(blockers))
             self._event(profile, "main", {"event": "main", "head": rc.head, "cause": f"release:{period}"})
             self._event(profile, period, {"event": "merged", "by": who.person, "head": rc.head})
         return self.release_candidate(profile, period)
@@ -1274,6 +1463,8 @@ class Register:
 
             def plan():
                 self._require("expedite_gate_failed", ruling.state, "validated")
+                if unverified := self._ruling_unverified(ruling):
+                    raise Refused("unverified", "; ".join(unverified))
                 self._main_unfenced(profile)
                 manifest = self._manifest(ruling)
                 result = self._gates.evaluate("expedite", manifest, self)
@@ -1313,6 +1504,8 @@ class Register:
             if self.ledger.effect(key) is None:
                 if ruling.state != "expedited":
                     raise Refused("not_expedited", f"{ruling.id} is {ruling.state}")
+                if unverified := self._ruling_unverified(ruling):
+                    raise Refused("unverified", "; ".join(unverified))
                 if self.main_head(profile) != planned["base"]:
                     raise Refused("main_moved", "main moved since the expedited ruling was planned")
                 self._ref_idle(profile, MAIN)
@@ -1381,24 +1574,77 @@ class Register:
             if not ended:
                 raise Refused("expedite_in_flight", f"{ruling.id}'s expedited deploy holds main")
 
-    def revert(self, ruling_id: str, *, actor: str, reason: str) -> Ruling:
-        """A production problem pulls a merged ruling. The source-control boundary
-        builds the commit that undoes it on main; the ruling moves to reverted, so
-        its golden rewrites and its case's join drop out of what is active."""
+    def revert(self, ruling_id: str, *, actor: str, reason: str):
+        """A production problem pulls a merged ruling, or a shipped engineering patch
+        or answer key correction. The source-control boundary builds the commit that
+        undoes it on main; a ruling moves to reverted, so its golden rewrites and its
+        case's join drop out of what is active; the others read as reverted."""
         with self._tx():
-            ruling = self.get(ruling_id)
-            profile = ruling.profile["name"]
+            profile = self._item_profile(ruling_id)
+            ruling = self.get(ruling_id) if self._is_ruling(ruling_id) else None
             who = self._resolve(actor, profile)
             if not who.has("engineer", "expert_lead"):
                 raise Refused("role", "reverts are made by engineering or the expert lead")
             self._need_reason(reason)
             self._ref_idle(profile, MAIN)
             self._main_unfenced(profile)
-            self._move(ruling, "reverted", "revert", who, reason)
-            commit = self._shipping_for().revert(self, profile, ruling_id, self.main_head(profile))
+            if ruling:
+                self._move(ruling, "reverted", "revert", who, reason)
+            elif self._status(ruling_id) != "shipped":
+                raise Refused("not_merged", f"{ruling_id} isn't shipped")
+            try:
+                commit = self._shipping_for().revert(self, profile, ruling_id, self.main_head(profile))
+            except (RevertConflict, PluginRefused) as conflict:
+                raise Refused("revert_conflict", f"{ruling_id} can't be undone alone: {conflict}") from None
             self._event(profile, "main", {"event": "main", "head": self._tip(profile, commit),
-                                          "cause": f"revert:{ruling.id}"})
-        return self.get(ruling_id)
+                                          "cause": f"revert:{ruling_id}", "reason": reason})
+        return self.get(ruling_id) if ruling else self._status(ruling_id)
+
+    def item_title(self, item_id: str) -> str:
+        """One line naming what a release item is, for its commit and the PR."""
+        if self._is_ruling(item_id):
+            return self.get(item_id).content["statement"]
+        if change := self.record(item_id, "golden_change"):
+            return f"golden {change['op']} {change['case_id']}"
+        if patch := self.record(item_id, "engineering_patch"):
+            return f"engineering {patch['change'].replace('_', ' ')}: {patch['summary']}"
+        correction = self.record(item_id, "answer_key_correction")
+        return f"answer key correction, {correction['case_id']}: {correction['statement']}"
+
+    def _status(self, item_id: str) -> str | None:
+        """Where an engineering patch or an answer key correction stands."""
+        if self.record(item_id, "engineering_patch"):
+            return self.engineering_patch(item_id)["status"]
+        if self.record(item_id, "answer_key_correction"):
+            return self.answer_key_correction(item_id)["status"]
+        return None
+
+    def _is_ruling(self, item_id: str) -> bool:
+        return self._db.execute("SELECT 1 FROM rulings WHERE id = ?", (item_id,)).fetchone() is not None
+
+    def _item_profile(self, item_id: str) -> str:
+        """The profile of anything a release carries."""
+        for kind in ("golden_change", "engineering_patch", "answer_key_correction"):
+            if found := self.record(item_id, kind):
+                return found["profile"]
+        return self.get(item_id).profile["name"]
+
+    def _shipped(self, profile: str, item_id: str, match=lambda item: True) -> str | None:
+        """Where a non-ruling item stands in the releases: in_candidate, shipped,
+        reverted, or withdrawn (built, then dropped); None if never built. `match`
+        picks which queuing of it counts (an engineering patch can be queued again)."""
+        for period in self._periods(profile):
+            events = self._events(profile, period)
+            if not any(i["id"] == item_id and match(i) for e in events for i in e.get("items", ())):
+                continue
+            rc = self.release_candidate(profile, period)
+            if not any(i["id"] == item_id and match(i) for i in rc.items):
+                return "withdrawn"
+            if not rc.merged:
+                return "in_candidate"
+            reverted = any(e["cause"] == f"revert:{item_id}" for e in self.main_events(profile))
+            return "reverted" if reverted else "shipped"
+        return None
 
     # -- ref moves: reserved against the decision they carry ---------------------
 
@@ -1529,6 +1775,7 @@ class Register:
         added = [c for c in after["membership"]["cases"] if c["case_id"] == case]
         change = {"op": "join", "case_id": case, "ruling_id": ruling.id,
                   "strata": added[0]["strata"] if added else {}}
+        approval = {"subject_id": ruling.subject_id, "version": ruling.version}  # the approval it stands on
         try:
             expected = golden_module.apply(before["membership"], change)
         except ValueError:
@@ -1537,7 +1784,7 @@ class Register:
             raise Refused("builder", "a ruling's commit must join exactly its triggering case")
         self.ledger.put_records([make_record("golden_change", {
             "profile": profile, "proposal": None, "from": before["digest"], "to": after["digest"],
-            **change})])
+            **change, **approval})])
 
     # -- golden governance -------------------------------------------------
 
@@ -1555,27 +1802,26 @@ class Register:
                 raise Refused("role", "experts adopt the founding set")
             if self.founding(profile):
                 raise Refused("already_adopted", "the founding set is adopted once")
-            if who.person in self._founding_status(membership_id)["signers"]:
+            if who.person in self._founding_status(membership_id, profile)["signers"]:
                 raise Refused("once", "each person signs the founding set once")
             self._decide("golden_founding", membership_id, who,
                          "lead" if who.has("expert_lead") else "expert", "approve", "", request_id)
-            return self._founding_status(membership_id)
+            return self._founding_status(membership_id, profile)
 
     def founding(self, profile: str) -> str | None:
         """The digest of the adopted founding membership, if there is one."""
         for (ref,) in self._db.execute(
                 "SELECT ref FROM decisions WHERE kind = 'golden_founding' ORDER BY seq").fetchall():
             found = self.record(ref, "golden")
-            if found["profile"] == profile and self._founding_status(ref)["adopted"]:
+            if found["profile"] == profile and self._founding_status(ref, profile)["adopted"]:
                 return found["digest"]
         return None
 
-    def _founding_status(self, membership_id) -> dict:
-        rows = self._db.execute("SELECT person, capacity FROM decisions WHERE kind = 'golden_founding' "
-                                "AND ref = ?", (membership_id,)).fetchall()
-        people = {p for p, _ in rows}
+    def _founding_status(self, membership_id, profile) -> dict:
+        counted = self._approvals("golden_founding", membership_id, profile)
+        people = {r["person"] for r in counted}
         return {"signers": sorted(people), "adopted": len(people) >= golden_module.FOUNDING_QUORUM
-                and any(c == "lead" for _, c in rows)}
+                and any(r["capacity"] == "lead" for r in counted)}
 
     @_signs
     def propose_golden_change(self, membership_id: str, *, op: str, case_id: str, strata: dict | None,
@@ -1616,10 +1862,12 @@ class Register:
             who = self._resolve(actor, change["profile"])
             if not who.has(*EXPERTS):
                 raise Refused("role", "experts validate golden changes")
-            signers = dict(self._db.execute("SELECT capacity, person FROM decisions WHERE "
-                                            "kind = 'golden_change' AND ref = ?", (change_id,)).fetchall())
+            signers = {r["capacity"]: r["person"] for r in self._approvals("golden_change", change_id,
+                                                                            change["profile"])}
             if signers.get("proposer") == who.person:
                 raise Refused("self_validation", "the proposer can't validate their own change")
+            if "validator" in signers:
+                raise Refused("once", "a membership change is validated once")
             self._decide("golden_change", change_id, who, "validator", "approve", "", request_id)
             return self._golden_change(change)
 
@@ -1635,14 +1883,15 @@ class Register:
     def _golden_change(self, change) -> dict:
         """A change and where it stands: proposed, approved, in a candidate, shipped
         or withdrawn (its commit dropped). A join stands with its ruling."""
-        if change["op"] == "join":
-            state = self._read(change["ruling_id"]).state
-            ok = state in ("validated", "in_release_candidate", "expedited", "merged")
+        if change["op"] == "join":  # it stands on exactly the approval that made it, while that stands
+            ruling = self._read(change["ruling_id"])
+            ok = (ruling.state in ("validated", "in_release_candidate", "expedited", "merged")
+                  and (ruling.subject_id, ruling.version) == (change.get("subject_id"), change.get("version"))
+                  and not self._ruling_unverified(ruling))
             return {**change, "status": "approved" if ok else "withdrawn", "approved_at": None,
                     "governs": ok}
-        rows = self._db.execute("SELECT capacity, at FROM decisions WHERE kind = 'golden_change' "
-                                "AND ref = ?", (change["id"],)).fetchall()
-        at = dict(rows).get("validator")
+        counted = {r["capacity"]: r["at"] for r in self._approvals("golden_change", change["id"], change["profile"])}
+        at = counted.get("validator") if "proposer" in counted else None  # two people, both counted
         status = "approved" if at else "proposed"
         for profile_, period in self._db.execute(
                 "SELECT DISTINCT profile, period FROM releases WHERE profile = ? AND period <> 'main'",
@@ -1701,6 +1950,215 @@ class Register:
             if queue["profile"] == profile:
                 return queue
         return None
+
+    # -- engineering patches -------------------------------------------------------
+    # A model swap, a dependency bump or a refactor: opened by an engineer, not tied
+    # to a ruling. Its evidence is a full run with the policy's repeats on the base
+    # it ships on (an `engineering_run`, recorded like any evidence). Every outcome
+    # the run moves is derived here from the run's records, and the expert lead
+    # signs off each moved case on its own. Queued with one run, it enters the next
+    # release candidate as its own commit, exactly the tree that run ran, and is
+    # dropped and merged with the rest; queuing, building and merging each ask the
+    # engineering gate and every moved case's sign-off again.
+
+    def open_engineering_patch(self, profile: str, *, kind: str, summary: str, patches: list,
+                               actor: str, request_id: str) -> str:
+        """An engineer opens an engineering patch: code patches, inside the profile's
+        engineering allowlist, never its experts' allowlist."""
+        def change():
+            prof = self._latest_profile(profile)
+            who = self._resolve(actor, prof.name)
+            if not who.has("engineer"):
+                raise Refused("role", "engineering patches are opened by engineering")
+            rec = make_record("engineering_patch", {
+                "profile": prof.name, "profile_version": prof.version, "opened": new_id("eng"),
+                "opened_by": who.person, "change": kind,
+                "summary": sessions_module.statement(summary) or summary, "patches": patches})
+            if problems := self._engineering_problems(rec):
+                raise Refused("engineering", "; ".join(problems))
+            self.ledger.put_records([rec])
+            return rec["id"]
+        with self._tx():
+            return self.ledger.command(request_id, "open_engineering_patch", {
+                "profile": profile, "kind": kind, "summary": summary, "patches": patches, "actor": actor}, change)
+
+    def _engineering_problems(self, patch) -> list[str]:
+        """Why a stored engineering patch isn't one: asked when it is opened and again
+        whenever it is queued, built or merged, so a record written any other way
+        never ships. Exactly its fields; a registered profile; opened by someone who
+        is an engineer there now; one of the kinds, summarised in one line; code
+        patches only, each file once, inside the engineering allowlist and never the
+        experts' allowlist or config/eitl/ (Profile.engineering_allows)."""
+        fields = {"id", "kind", "profile", "profile_version", "opened", "opened_by", "change", "summary", "patches"}
+        if not isinstance(patch, dict) or set(patch) != fields:
+            return ["an engineering patch has exactly its fields"]
+        document = self.profile_document(patch["profile"], patch["profile_version"]) if isinstance(
+            patch["profile"], str) and isinstance(patch["profile_version"], int) else None
+        if document is None:
+            return ["an engineering patch belongs to a registered profile"]
+        prof = Profile.from_document(document)
+        problems = []
+        if "engineer" not in (self._roles_of(patch["opened_by"], prof.name) or ()):
+            problems.append("engineering patches are opened by engineering")
+        if patch["change"] not in ENGINEERING_KINDS or sessions_module.statement(patch["summary"]) != patch["summary"]:
+            problems.append(f"a patch is one of {ENGINEERING_KINDS}, summarised in one line")
+        patches = patch["patches"]
+        if not isinstance(patches, list) or not patches or len({
+                p.get("path") for p in patches if isinstance(p, dict)}) != len(patches):
+            return [*problems, "an engineering patch changes at least one file, each once"]
+        if not all(isinstance(p, dict) and set(p) == {"kind", "path", "base_digest", "content"}
+                   and p["kind"] == "code" and isinstance(p["path"], str) and prof.engineering_allows(p["path"])
+                   and isinstance(p["base_digest"], str) and isinstance(p["content"], str)
+                   and len(p["content"].encode()) <= sessions_module.MAX_PATCH_BYTES for p in patches):
+            problems.append("an engineering patch is code inside the profile's engineering allowlist: rules and "
+                            "prompts change only by ruling")
+        return problems
+
+    def engineering_patch(self, patch_id: str) -> dict:
+        """A patch and where it stands: open, queued (with one full run), in_candidate,
+        shipped, reverted, or withdrawn (dropped: run and queue it again)."""
+        patch = self.record(patch_id, "engineering_patch")
+        if patch is None:
+            raise Refused("unknown_record", patch_id)
+        row = self._db.execute(
+            "SELECT d.seq, d.ref, d.at FROM decisions d JOIN records r ON r.id = d.ref AND r.kind = 'engineering_run' "
+            "WHERE d.kind = 'engineering_queue' AND json_extract(r.body, '$.patch_id') = ? ORDER BY d.seq DESC "
+            "LIMIT 1", (patch_id,)).fetchone()
+        seq, run_id, at = row or (None, None, None)
+        status = "open" if row is None else self._shipped(
+            patch["profile"], patch_id, lambda item: item.get("queued") == seq) or "queued"
+        return {**patch, "status": status, "run_id": run_id, "queued": seq, "queued_at": at}
+
+    def engineering_patches(self, profile: str) -> list[dict]:
+        return [self.engineering_patch(i) for (i,) in self._db.execute(
+            "SELECT id FROM records WHERE kind = 'engineering_patch' AND json_extract(body, '$.profile') = ? "
+            "ORDER BY seq", (profile,)).fetchall()]
+
+    def engineering_moves(self, run_id: str) -> list[dict]:
+        """Every case the run moved among those its arms attempted, one manifest each:
+        what the lead signs off. Queuing, building and merging also count every case
+        of the base's governed plan, so a planned case the run never ran is a move
+        nobody can sign off (and the gate finds it undecided)."""
+        with self._snapshot():
+            return self._moves(self._engineering_run(run_id), None)
+
+    def engineering_signoff_queue(self, profile: str) -> list[dict]:
+        """What awaits the expert lead: each patch not in a candidate, shipped or
+        reverted, with its latest full run's moved cases whose sign-off doesn't count
+        yet (_signed_off), each the manifest a sign-off names."""
+        out = []
+        with self._snapshot():
+            for patch in self.engineering_patches(profile):
+                if patch["status"] in ("in_candidate", "shipped", "reverted"):
+                    continue
+                row = self._db.execute(
+                    "SELECT id FROM records WHERE kind = 'engineering_run' AND json_extract(body, '$.patch_id') = ? "
+                    "ORDER BY seq DESC LIMIT 1", (patch["id"],)).fetchone()
+                try:
+                    moves = self._moves(self._engineering_run(row[0]), None) if row else []
+                except Refused:  # its run's records don't derive: nothing the lead can sign
+                    continue
+                if unsigned := [m for m in moves if not self._signed_off(m["id"], patch)]:
+                    out.append({k: patch[k] for k in ("id", "change", "summary", "opened_by", "status")}
+                               | {"run_id": row[0], "moves": unsigned})
+        return out
+
+    def _engineering_run(self, run_id) -> dict:
+        run = self.record(run_id, "engineering_run") if isinstance(run_id, str) else None
+        if run is None or self.record(run["patch_id"], "engineering_patch") is None:
+            raise Refused("unknown_record", "no such engineering run")
+        return run
+
+    def _moves(self, run: dict, base: dict | None) -> list[dict]:
+        """Derived from the run's own arms, each bound to its receipts (bound_arm),
+        over the governed plan of `base` and every case either arm attempted; never
+        from the arms' own case lists."""
+        def need(record_id, kind):
+            found = self.record(record_id, kind) if isinstance(record_id, str) else None
+            if found is None:
+                raise Refused("evidence", f"the run's {kind} evidence is missing")
+            return found
+        arms = []
+        try:
+            for kind, check in (("baseline", "reference_check_id"), ("candidate", "candidate_check_id")):
+                arm = need(run[f"{kind}_id"], kind)
+                arms += [arm, bound_arm(self, need, arm, kind, need(run[check], "check"))]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise Refused("evidence", str(exc) if isinstance(exc, ValueError) else "the run's arms are malformed") from None
+        plan = golden_module.split(self._membership(base)["membership"])[0] if base else []
+        return [make_record("engineering_move", {"patch_id": run["patch_id"], "run_id": run["id"], "case_id": case,
+                                                 "outcome": outcome})
+                for case, outcome in moved_outcomes(plan, *arms).items()]
+
+    @_signs
+    def sign_off_move(self, run_id: str, case_id: str, *, move_id: str, actor: str, request_id: str) -> None:
+        """The expert lead signs off one moved case of an engineering patch's run, on
+        the manifest they saw (`move_id`). One case per signature; never the lead's
+        own patch."""
+        with self._tx():
+            run = self._engineering_run(run_id)
+            patch = self.record(run["patch_id"], "engineering_patch")
+            who = self._resolve(actor, patch["profile"])
+            if not who.has("expert_lead"):
+                raise Refused("role", "the expert lead signs off what an engineering patch moves")
+            if who.person == patch["opened_by"]:
+                raise Refused("self_validation", "the lead can't sign off their own engineering patch")
+            if not isinstance(case_id, str) or not isinstance(move_id, str):
+                raise Refused("batch", "one moved case per signature")
+            moved = {m["case_id"]: m for m in self._moves(run, None)}
+            if case_id not in moved:
+                raise Refused("not_moved", f"the run didn't move {case_id}")
+            if moved[case_id]["id"] != move_id:
+                raise StaleSubject("the moved case isn't what was shown; review it again")
+            if self._signed_off(move_id, patch):
+                raise Refused("once", "each moved case is signed off once")
+            self.ledger.put_records([moved[case_id]])
+            self._decide("engineering_signoff", move_id, who, "lead", "approve", "", request_id)
+
+    def _engineering_blockers(self, patch: dict, run: dict, base: dict) -> list[str]:
+        """Why this patch can't ship on `base` with this run: its full run doesn't
+        pass the engineering gate there, or a moved case lacks the lead's sign-off."""
+        stored = self.record(patch["id"], "engineering_patch")  # the record, not the status around it
+        if problems := self._engineering_problems(stored):
+            return problems
+        if run["patch_id"] != patch["id"] or run["base"] != {"ref": base["ref"]}:
+            return ["the run isn't of this patch on this base"]
+        result = self._gates.evaluate(ENGINEERING, {"patch": stored, "run": run, "base": base}, self)
+        blockers = [] if result.passed else [f"engineering gate {result.decision}: " + "; ".join(result.reasons)]
+        try:
+            unsigned = [m["case_id"] for m in self._moves(run, base) if not self._signed_off(m["id"], stored)]
+        except (Refused, KeyError, TypeError):
+            return [*blockers, "what the run moved can't be derived from its records"]
+        if unsigned:
+            blockers.append(f"{len(unsigned)} moved case(s) await the expert lead: {', '.join(unsigned)}")
+        return blockers
+
+    def _signed_off(self, move_id: str, patch: dict) -> bool:
+        """The lead's sign-off on one moved case counts only as _verify says: a lead in
+        the patch's profile, never its opener, sealed (decision 42)."""
+        return bool(self._approvals("engineering_signoff", move_id, patch["profile"], excluded={patch["opened_by"]}))
+
+    @_signs
+    def queue_engineering_patch(self, patch_id: str, *, run_id: str, actor: str, request_id: str) -> dict:
+        """Engineering queues a patch for the next release with one full run, of
+        exactly this patch on exactly the release base (main and whatever stacks
+        below it), which passes the engineering gate and whose every moved case the
+        lead signed off. Not while it is in a candidate or shipped."""
+        with self._tx():
+            patch = self.engineering_patch(patch_id)
+            who = self._resolve(actor, patch["profile"])
+            if not who.has("engineer"):
+                raise Refused("role", "engineering queues engineering patches")
+            if patch["status"] in ("in_candidate", "shipped", "reverted"):
+                raise Refused("engineering", f"{patch_id} is {patch['status']}")
+            run = self._engineering_run(run_id)
+            base = self._release_tip(patch["profile"], without=patch_id)
+            if run["patch_id"] != patch_id or run["base"] != {"ref": base["ref"]}:
+                raise Refused("release_base", "the full run must be of this patch on the release base")
+            if blockers := self._engineering_blockers(patch, run, base):
+                raise Refused("engineering", "; ".join(blockers))
+            self._decide("engineering_queue", run_id, who, "engineer", "queue", "", request_id)
+            return self.engineering_patch(patch_id)
 
     # -- invariant proposals ---------------------------------------------------
 
@@ -1837,7 +2295,7 @@ class Register:
                     "AND json_extract(ref, '$.run') = ? ORDER BY seq", (person, profile, case_id, run))]
 
     def _approved(self, profile: str) -> list[Ruling]:
-        return [r for r in self.rulings(profile) if r.state in APPROVED]
+        return [r for r in self.rulings(profile) if r.state in APPROVED and not self._ruling_unverified(r)]
 
     def _rulings_covering(self, profile: str, view: dict) -> list[dict]:
         return [{"id": r.id, "state": r.state, "statement": r.content["statement"], "scope": r.content["scope"]}
@@ -1969,8 +2427,9 @@ class Register:
                 "omitted", "stopped", "needed", "budget"}:
             return body
         route = (self._latest(found, "triage") or {"body": {"triage": {}}})["body"]["triage"].get("resolved_route")
-        if kind in ("restatement", "draft") and not sessions_module.patch_kinds(route):
-            raise Refused("triage_first", "triage comes first: resolve it to a ruling before proposing or patching")
+        if (kind == "restatement" and route is None) or (kind == "draft" and not sessions_module.patch_kinds(route)):
+            raise Refused("triage_first", "triage comes first: resolve it before restating what will be "
+                                          "recorded, and to a ruling before patching")
         if kind == "draft" and found["confirmation"] is None:
             raise Refused("confirm_first", "confirmation before code: the expert says yes to the restated "
                                            "ruling before any patch is drafted")
@@ -2132,6 +2591,157 @@ class Register:
             return issue_grant(self.ledger, lambda: plugin.grant_full_case(found["case_id"], actor=actor),
                                case_id=found["case_id"], actor=who.person, request_id=request_id)
 
+    # -- triage artifacts other than rulings ------------------------------------------
+    # A session whose triage resolved to an answer key correction, an engineering
+    # ticket or a recorded tolerance creates that artifact, and only that one: the
+    # assistant (or the expert) restates what will be recorded, the expert says yes,
+    # and the artifact stands on that yes, which a trigger checks for any writer.
+    # None carries a patch. A correction on a golden case changes the answer key
+    # every change is judged against, so it also needs a different validator, signed
+    # through the expected-value revision machinery, and ships as its own commit.
+
+    def _artifact(self, session_id: str, kind: str, actor: str) -> tuple[dict, dict, Identity]:
+        """The common body: the author's current confirmation, of a triage resolved
+        to exactly this artifact, in their own session."""
+        found, who = self._own_session(session_id, actor)
+        confirmation = found["confirmation"]
+        if confirmation is None:
+            raise Refused("unconfirmed", "the expert confirms what will be recorded before it is created")
+        triage = confirmation["body"]["triage"]
+        if triage["resolved_route"] != kind:
+            raise Refused("route", f"the confirmed route is {triage['resolved_route']}, not {kind}")
+        self._require_routed(found, triage)
+        if self._db.execute("SELECT 1 FROM records WHERE kind = ? AND json_extract(body, '$.confirmation_turn') = ?",
+                            (kind, confirmation["id"])).fetchone():
+            raise Refused("once", "one artifact per confirmation: classify and confirm again for another")
+        body = {"profile": found["profile"], "profile_version": found["profile_version"], "session": session_id,
+                "case_id": found["case_id"], "field": found["field"], "run": found["run"],
+                "statement": confirmation["body"]["statement"], "triage": triage,
+                "confirmation_turn": confirmation["id"], "author": who.person}
+        return found, body, who
+
+    @_signs
+    def record_tolerance(self, session_id: str, *, actor: str, request_id: str) -> str:
+        """Both answers are defensible: recorded, with no patch."""
+        return self._create_artifact(session_id, "tolerance", actor, request_id)
+
+    @_signs
+    def file_engineering_ticket(self, session_id: str, *, actor: str, request_id: str) -> str:
+        """An input the target never got: a ticket for engineering, not a ruling."""
+        return self._create_artifact(session_id, "engineering_ticket", actor, request_id)
+
+    def _create_artifact(self, session_id, kind, actor, request_id) -> str:
+        def change():
+            _, body, who = self._artifact(session_id, kind, actor)
+            rec = make_record(kind, body)
+            self.ledger.put_records([rec])
+            self._decide("artifact_signature", rec["id"], who, "author", kind, "", f"{request_id}/author")
+            return rec["id"]
+        with self._tx():
+            return self.ledger.command(request_id, kind, {"session": session_id, "actor": actor}, change)
+
+    def artifacts(self, profile: str, kind: str) -> list[dict]:
+        """Recorded tolerances or engineering tickets of a profile, oldest first: those
+        their author signed (a record alone is nobody's say-so)."""
+        if kind not in ("tolerance", "engineering_ticket"):
+            raise Refused("artifact", "tolerances and engineering tickets are listed here")
+        found = [self.record(i, kind) for (i,) in self._db.execute(
+            "SELECT id FROM records WHERE kind = ? AND json_extract(body, '$.profile') = ? ORDER BY seq",
+            (kind, profile)).fetchall()]
+        return [a for a in found if self._artifact_signed(a)]
+
+    def _artifact_signed(self, artifact: dict) -> bool:
+        """Its author's own signature counts (_verify)."""
+        return bool(self._approvals("artifact_signature", artifact["id"], artifact["profile"],
+                                    author=artifact["author"]))
+
+    @_signs
+    def correct_answer_key(self, session_id: str, *, expected: dict, actor: str, request_id: str) -> str:
+        """The target was right and the key was wrong (or stale): the case's complete
+        expected answer, as the expert confirmed it. On a case outside the golden
+        membership of the release base, the author's record is all, with no patch.
+        On a golden case it is a proposed revision of the answer key, signed by its
+        author now and by a different expert to validate it (validate_correction)."""
+        def change():
+            found, body, who = self._artifact(session_id, "answer_key_correction", actor)
+            fields = self._vocabulary({"name": found["profile"], "version": found["profile_version"]})["fields"]
+            if not isinstance(expected, dict) or set(expected) != set(fields) or not all(
+                    isinstance(v, str) and v for v in expected.values()):
+                raise Refused("correction", f"a correction gives the complete expected answer: {', '.join(fields)}")
+            tip = self._release_tip(found["profile"]) if self._shipping is not None else None
+            with self._plugin(found["profile"]) as plugin:
+                ref = tip["ref"] if tip else plugin.describe()["source_ref"]
+                members = self._membership(tip)["membership"] if tip else plugin.get_golden(ref)
+                old = plugin.expected_revision(found["case_id"], ref=ref)
+            golden = found["case_id"] in {c["case_id"] for c in members["cases"]}
+            rec = make_record("answer_key_correction", body | {"golden": golden, "expected": expected, "old": old})
+            self.ledger.put_records([rec])
+            if golden:
+                if old is None:
+                    raise Refused("correction", "the golden case has no expected answer to correct")
+                manifest = self._correction_manifest(rec)
+                self.ledger.put_records([manifest])
+                self._decide("revision_signature", manifest["id"], who, "author", "approve", "", f"{request_id}/author")
+            else:  # the author's record is all: their own signature on it
+                self._decide("artifact_signature", rec["id"], who, "author", "answer_key_correction", "",
+                             f"{request_id}/author")
+            return rec["id"]
+        with self._tx():
+            return self.ledger.command(request_id, "correct_answer_key", {
+                "session": session_id, "expected": expected, "actor": actor}, change)
+
+    def _correction_manifest(self, correction: dict) -> dict:
+        """The proposed revision of one golden case's expected answer, as the revision
+        machinery signs and materialises it: derived from the correction, never supplied."""
+        policy = (self.profile_document(correction["profile"], correction["profile_version"]) or {}).get(
+            "evaluation") or {}
+        return make_record("revision_manifest", {
+            "ruling_id": None, "correction_id": correction["id"],
+            "regressions": [{"case_id": correction["case_id"], "criteria": sorted(correction["expected"])}],
+            "old": correction["old"], "new_content_hash": digest(correction["expected"]),
+            "evaluation_id": None, "policy_version": policy.get("version"), "label": "correction"})
+
+    @_signs
+    def validate_correction(self, correction_id: str, *, actor: str, request_id: str) -> dict:
+        """A different expert validates a golden answer key correction: the second
+        signature on its revision manifest."""
+        with self._tx():
+            correction = self.record(correction_id, "answer_key_correction")
+            if correction is None or not correction["golden"]:
+                raise Refused("correction", "only a golden case's correction is validated")
+            who = self._resolve(actor, correction["profile"])
+            if not who.has(*EXPERTS):
+                raise Refused("role", "experts validate answer key corrections")
+            if who.person == correction["author"]:
+                raise Refused("self_validation", "the author can't validate their own correction")
+            manifest = self._correction_manifest(correction)
+            if "validator" in self._revision_signers(manifest["id"]):
+                raise Refused("once", "a correction is validated once")
+            self._decide("revision_signature", manifest["id"], who, "validator", "approve", "", request_id)
+            return self.answer_key_correction(correction_id)
+
+    def answer_key_correction(self, correction_id: str) -> dict:
+        """A correction and where it stands: recorded (not golden: its author's signed
+        record, nothing more; unsigned if that signature doesn't count), or
+        for a golden case proposed, approved (validated), in_candidate, shipped,
+        reverted, or withdrawn (its commit dropped)."""
+        correction = self.record(correction_id, "answer_key_correction")
+        if correction is None:
+            raise Refused("unknown_record", correction_id)
+        if not correction["golden"]:  # recorded on its author's signature
+            return {**correction, "status": "recorded" if self._artifact_signed(correction) else "unsigned",
+                    "manifest_id": None, "approved_at": None}
+        manifest_id = self._correction_manifest(correction)["id"]
+        signed = {r["capacity"]: r["at"] for r in self._revision_approvals(manifest_id)}
+        status = self._shipped(correction["profile"], correction_id) or (
+            "approved" if {"author", "validator"} <= set(signed) else "proposed")
+        return {**correction, "status": status, "manifest_id": manifest_id, "approved_at": signed.get("validator")}
+
+    def answer_key_corrections(self, profile: str) -> list[dict]:
+        return [self.answer_key_correction(i) for (i,) in self._db.execute(
+            "SELECT id FROM records WHERE kind = 'answer_key_correction' AND json_extract(body, '$.profile') = ? "
+            "ORDER BY seq", (profile,)).fetchall()]
+
     # -- evidence ----------------------------------------------------------
     # The gate reads through these, inside the command's own transaction.
 
@@ -2184,15 +2794,19 @@ class Register:
         return None
 
     def tripwire_cleared(self, subject_id: str) -> bool:
-        return self._db.execute(
-            "SELECT 1 FROM decisions WHERE kind = 'tripwire_clearance' AND ref = ?", (subject_id,)
-        ).fetchone() is not None
+        row = self._db.execute("SELECT json_extract(manifest, '$.profile.name') FROM subjects WHERE subject_id = ?",
+                               (subject_id,)).fetchone()
+        return bool(row and self._approvals("tripwire_clearance", subject_id, row[0]))
 
     def unsettled_effects(self, workflow_id: str) -> list[str]:
         return [e.key for e in self.ledger.unsettled(workflow_id=workflow_id)]
 
     def submissions(self, operation_ids) -> dict[str, str]:
         return self.ledger.submissions(set(operation_ids))
+
+    def submitted(self, operation_ids) -> dict[str, dict]:
+        return {op: {"key": key, "request": self.ledger.effect(key).request}
+                for op, key in self.ledger.submissions(set(operation_ids)).items()}
 
     def unsettled_under(self, keys) -> list[str]:
         return [e.key for e in self.ledger.unsettled_under(keys)]
@@ -2273,10 +2887,9 @@ class Register:
             return self._revision_signers(manifest_id)
 
     def revision_signatures(self, manifest_id: str) -> list[dict]:
-        """Who signed a manifest, for the target that materialises it."""
-        return [{"person": person, "capacity": capacity} for person, capacity in self._db.execute(
-            "SELECT person, capacity FROM decisions WHERE kind = 'revision_signature' AND ref = ? "
-            "ORDER BY seq", (manifest_id,))]
+        """Who signed a manifest (the signatures that count), for the target that
+        materialises it."""
+        return [{"person": r["person"], "capacity": r["capacity"]} for r in self._revision_approvals(manifest_id)]
 
     def record_revision(self, manifest_id: str, *, rev_id: str, content_hash: str,
                         answer_key_ref: str, request_id: str) -> dict:
@@ -2311,6 +2924,131 @@ class Register:
             self._need_reason(reason)
             self._decide("tripwire_clearance", subject_id, who, "lead", "clear", reason, request_id)
 
+    # -- approvals: which rows count (decision 42) --------------------------------------
+
+    def _sealed(self, kind: str, ref: str, row: dict) -> bool:
+        """The seal seam. Decision 42: an approval counts only if the register command
+        that recorded it sealed its verified fields (kind, ref, person, capacity,
+        decision, and the role it was checked against) with a MAC whose key is held
+        outside the database. That seal is its own block, not built yet, so every row
+        passes this step for now and the checks after it decide. Until it lands, a row
+        written by hand that names someone holding the role now is still counted; the
+        seal is what closes that. Every approval is read through _verify, which asks
+        this first."""
+        return True
+
+    def _verify(self, kind: str, ref: str, profile: str, rows, *, author: str | None = None,
+                excluded=()) -> list[dict]:
+        """The one verifier for every approval kind: which of `rows` (dicts with person,
+        capacity, decision, at, and the boundary's authentication and the roles it
+        checked; oldest first) count. A row counts only if it is sealed (_sealed);
+        the signing boundary recorded how it was signed (_authenticated: every
+        approval kind is a signature); its capacity is one the kind takes, with a
+        decision that capacity gives (APPROVALS); its person is exactly that canonical
+        person holding the capacity's role in the profile (_roles_of); an author row
+        is exactly `author`, a validator never `author`, a lead's approval never
+        `author`, and nobody in `excluded` counts. Per ref a person counts once and a
+        capacity once (founding: a person once). Only counted rows take those slots,
+        so a row that doesn't count keeps nobody out. What a quorum needs (both a
+        proposer and a validator, three people with a lead) is its consumer's."""
+        policy, counted, people, capacities = APPROVALS[kind], [], set(), set()
+        for row in rows:
+            rule = policy.get(row["capacity"])
+            if (rule is None or row["decision"] not in rule[1] or not self._sealed(kind, ref, row)
+                    or not self._authenticated(row)):
+                continue
+            person = row["person"]
+            roles = self._roles_of(person, profile, row)
+            if roles is None or not roles & set(rule[0]) or person in excluded:
+                continue
+            if (row["capacity"] == "author" and person != author) or (person == author and (
+                    row["capacity"] == "validator" or (row["capacity"], row["decision"]) == ("lead", "approve"))):
+                continue
+            if person in people or (kind != "golden_founding" and row["capacity"] in capacities):
+                continue
+            people.add(person)
+            capacities.add(row["capacity"])
+            counted.append(row)
+        return counted
+
+    def _authenticated(self, row) -> bool:
+        """Whether the signing boundary (_signed_in) recorded how this row was signed,
+        as it would have: a sign-in whose attestation it consumed (signing_uses) and
+        whose principal the identity adapter maps to the row's person; or the named
+        development policy, which counts only on a register signing under it. A row
+        with no record, or another's, was never signed here."""
+        audit = row.get("authentication")
+        if audit == {"policy": DEVELOPMENT_SIGNING.name}:
+            return self._signing_policy is DEVELOPMENT_SIGNING
+        person_of = getattr(self._identities, "person_of", None)
+        if not isinstance(audit, Mapping) or set(audit) != {*AUDIT, "level"} or person_of is None:
+            return False
+        try:
+            mapped = person_of(audit["iss"], audit["sub"])
+            used = self._db.execute("SELECT 1 FROM signing_uses WHERE attestation = ?", (audit["id"],)).fetchone()
+        except (TypeError, ValueError, sqlite3.Error):
+            return False
+        return mapped == row["person"] and used is not None
+
+    def _roles_of(self, person, profile: str, row: Mapping | None = None) -> frozenset | None:
+        """The roles `person` (a canonical person) holds in `profile` now, as _resolve
+        gives anyone's: the identity adapter's, or, for an adapter reporting group
+        names, what the profile's bindings give them. A sign-in adapter knows a person
+        only while they act; for anyone else the roles the boundary checked a row's
+        signer against stand, if the boundary recorded a sign-in it mapped to this
+        person (_authenticated). None: nobody this person can be named as."""
+        try:
+            who = self._resolve(person, profile)
+        except (Refused, TypeError):
+            who = None
+        if who is not None:
+            return who.roles if who.person == person else None
+        audit, roles = (row or {}).get("authentication"), (row or {}).get("roles")
+        if (isinstance(audit, Mapping) and "sub" in audit and isinstance(roles, (list, tuple))
+                and all(isinstance(r, str) for r in roles) and self._authenticated(row)):
+            return frozenset(roles)
+        return None
+
+    def _approvals(self, kind: str, ref: str, profile: str, **rules) -> list[dict]:
+        """The approvals of `kind` on `ref` that count: the decision rows, through _verify."""
+        rows = [{"person": p, "capacity": c, "decision": d, "at": at,
+                 "authentication": json.loads(a) if a else None, "roles": json.loads(r) if r else None}
+                for p, c, d, at, a, r in self._db.execute(
+                    "SELECT person, capacity, decision, at, authentication, roles FROM decisions "
+                    "WHERE kind = ? AND ref = ? ORDER BY seq", (kind, ref)).fetchall()]
+        return self._verify(kind, ref, profile, rows, **rules)
+
+    def _subject_author(self, subject_id: str) -> str | None:
+        row = self._db.execute("SELECT json_extract(manifest, '$.ruling.author') FROM subjects WHERE subject_id = ?",
+                               (subject_id,)).fetchone()
+        return row[0] if row else None
+
+    def _ruling_unverified(self, ruling: Ruling) -> list[str]:
+        """Why the ruling's current approval isn't verified: every signed move since
+        it last entered draft (propose, validate, a dispute and the lead's settling
+        it, the expedite marks) must rest on signatures that count (_verify), as many
+        capacities as the move needs, the actor being the latest of them. A row
+        written by hand moves the state for the trigger, never for the consumers
+        that ship: build, merge, expedite, joins and sessions ask here."""
+        history = list(ruling.history)
+        start = max((i + 1 for i, t in enumerate(history) if t.to_state == "draft"), default=0)
+        problems = []
+        for i in range(start, len(history)):
+            t = history[i]
+            if t.kind not in SIGNED:
+                continue
+            decisions, capacities, quorum = SIGNED[t.kind]
+            epoch = history[i - 1].seq if i else 0
+            rows = [{"person": s.signer, "capacity": s.capacity, "decision": s.decision, "at": s.at,
+                     "authentication": s.authentication, "roles": s.roles}
+                    for s in ruling.signatures if s.subject_id == t.subject_id and s.epoch == epoch
+                    and s.decision in decisions and s.capacity in capacities]
+            counted = self._verify("ruling", t.subject_id, ruling.profile["name"], rows,
+                                   author=self._subject_author(t.subject_id))
+            if len({r["capacity"] for r in counted}) < quorum or not counted or counted[-1]["person"] != t.actor:
+                problems.append(f"{ruling.id}'s {t.kind} doesn't rest on verified signatures")
+        return problems
+
     def _decide(self, kind, ref, who, capacity, decision, reason, request_id):
         if not isinstance(request_id, str) or not request_id:
             raise Refused("request_id", "a request id is required")
@@ -2318,14 +3056,30 @@ class Register:
             raise Refused("replayed_request", "this request was already used")
         self._db.execute(
             "INSERT INTO decisions (request_id, kind, ref, person, capacity, decision, reason, at, "
-            "authentication) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "authentication, roles) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (request_id, kind, ref, who.person, capacity, decision, reason, self._now(),
-             None if kind in UNSIGNED_DECISIONS else self._signed_in(who)))
+             None if kind in UNSIGNED_DECISIONS else self._signed_in(who), json.dumps(sorted(who.roles))))
 
     def _revision_signers(self, manifest_id) -> set:
-        return {c for (c,) in self._db.execute(
-            "SELECT capacity FROM decisions WHERE kind = 'revision_signature' AND ref = ?",
-            (manifest_id,))}
+        return {r["capacity"] for r in self._revision_approvals(manifest_id)}
+
+    def _revision_approvals(self, manifest_id) -> list[dict]:
+        """The counted signatures on a revision manifest: its author is the ruling's
+        (latest version's) or the golden correction's author."""
+        manifest = self.record(manifest_id, "revision_manifest")
+        if manifest is None:
+            return []
+        if manifest.get("correction_id"):
+            owner = self.record(manifest["correction_id"], "answer_key_correction")
+            if owner is None or not owner["golden"]:
+                return []
+            profile, author = owner["profile"], owner["author"]
+        else:
+            if not self._is_ruling(manifest.get("ruling_id") or ""):
+                return []
+            ruling = self._read(manifest["ruling_id"])
+            profile, author = ruling.profile["name"], ruling.author
+        return self._approvals("revision_signature", manifest_id, profile, author=author)
 
     @staticmethod
     def _reviewer_label(reviewed, case_id) -> str | None:

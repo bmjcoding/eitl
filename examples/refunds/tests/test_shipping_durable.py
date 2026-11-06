@@ -1,6 +1,6 @@
 """Step 4 on Temporal: the cutoff Schedule firing on the full dev server, the
-release candidate it starts, the Expedite and Deploy workflows, and an unknown
-deploy blocking the next."""
+release candidate it starts, an engineering patch's full run, the Expedite and
+Deploy workflows, and an unknown deploy blocking the next."""
 
 import asyncio
 import uuid
@@ -30,21 +30,26 @@ from eitl.durable.worker import (  # noqa: E402
     schedule_cutoff,
     schedule_staleness,
     start_deploy,
+    start_engineering_run,
     start_expedite,
     start_release_candidate,
 )
 from eitl.durable.workflows import (  # noqa: E402
     CutoffRequest,
     DeployRequest,
+    EngineeringRequest,
     ExpediteRequest,
     ReleaseRequest,
     StalenessRequest,
 )
+from eitl.evaluation import store_patches  # noqa: E402
 from eitl.evidence import EvidenceGate  # noqa: E402
+from eitl.identity import DEVELOPMENT_SIGNING  # noqa: E402
 from eitl.ledger import LedgerRefused  # noqa: E402
 from eitl.release import MAIN, branch, pull, settle  # noqa: E402
 from flow import IDENTITIES, RULING_RULES, make_world  # noqa: E402
 from shipping import Shop  # noqa: E402
+from test_engineering import opened, swap  # noqa: E402
 from test_evidence import clear, evaluated, sign  # noqa: E402
 from test_expedite import LOOSE, expedited  # noqa: E402
 
@@ -65,7 +70,7 @@ def boring(history: str, world) -> list[str]:
 def activities(shop, client, queue):
     return Activities(shop.world.root / "register.sqlite3", shop.world.plugin, identities=IDENTITIES,
                       gates=EvidenceGate(), repo=shop.repo, coordinator=shop.coordinator, client=client,
-                      task_queue=queue)
+                      task_queue=queue, signing=DEVELOPMENT_SIGNING)  # as the world's register signs
 
 
 async def finished(client, workflow_id, seconds=60, *, only_prefix=False):
@@ -127,6 +132,36 @@ def test_the_cutoff_schedule_fires_and_builds_the_weeks_release_candidate(tmp_pa
     shop.review(period)
     shop.merge(period)
     assert reg.get(ruling_id).state == "merged" and shop.repo.ref(MAIN) == rc.head["commit"]
+
+
+def test_an_engineering_patchs_full_run_is_an_engineering_run_workflow(tmp_path):
+    world = make_world(tmp_path)
+    shop, reg = Shop(world, workers=()), world.register
+    patch_id = opened(shop, swap(world))
+    patch = reg.record(patch_id, "engineering_patch")
+    request = EngineeringRequest("refunds", 1, patch_id, reg.release_base("refunds")["ref"],
+                                 store_patches(reg, patch["patches"]))
+
+    async def main():
+        async with await local_env() as env:
+            client, queue = env.client, f"q-{uuid.uuid4()}"
+            async with running(client, activities(shop, client, queue), queue=queue):
+                with pytest.raises(ValueError, match="engineering patch"):  # a patch set that isn't the patch's
+                    await start_engineering_run(client, world.root / "register.sqlite3", EngineeringRequest(
+                        "refunds", 1, patch_id, request.base_ref, store_patches(reg, [])), task_queue=queue)
+                handle = await start_engineering_run(client, world.root / "register.sqlite3", request,
+                                                     task_queue=queue)
+                return await handle.result(), await keep_history(handle, "engineering-succeeded")
+
+    run_id, history = asyncio.run(main())
+    assert boring(history, world) == [] and patch["summary"] not in history
+    assert "not as described" not in history  # the patch's code stays in the register
+    moved = reg.engineering_moves(run_id)
+    assert [m["case_id"] for m in moved] == ["case_048", "case_049"]
+    for move in moved:
+        reg.sign_off_move(run_id, move["case_id"], move_id=move["id"], actor="lee", request_id=str(uuid.uuid4()))
+    assert reg.queue_engineering_patch(patch_id, run_id=run_id, actor="eng",
+                                       request_id=str(uuid.uuid4()))["status"] == "queued"
 
 
 def test_an_expedited_ruling_ships_alone_through_the_expedite_workflow(tmp_path):
@@ -232,7 +267,8 @@ def test_a_delayed_branch_move_never_restores_a_dropped_commit(tmp_path):
         async with await local_env() as env:
             client, queue = env.client, f"q-{uuid.uuid4()}"
             acts = PausedMove(world.root / "register.sqlite3", world.plugin, identities=IDENTITIES,
-                              gates=EvidenceGate(), repo=shop.repo, coordinator=shop.coordinator)
+                              gates=EvidenceGate(), repo=shop.repo, coordinator=shop.coordinator,
+                              signing=DEVELOPMENT_SIGNING)
             async with running(client, acts, queue=queue):
                 handle = await start_release_candidate(client, world.root / "register.sqlite3",
                                                        ReleaseRequest("refunds", 1, "2026-W45"), task_queue=queue)
@@ -273,7 +309,8 @@ def test_a_lost_expedite_completion_is_retried_from_its_receipt(tmp_path):
         async with await local_env() as env:
             client, queue = env.client, f"q-{uuid.uuid4()}"
             acts = LostComplete(world.root / "register.sqlite3", world.plugin, identities=IDENTITIES,
-                                gates=EvidenceGate(), repo=shop.repo, coordinator=shop.coordinator)
+                                gates=EvidenceGate(), repo=shop.repo, coordinator=shop.coordinator,
+                                signing=DEVELOPMENT_SIGNING)
             async with running(client, acts, queue=queue):
                 handle = await start_expedite(client, world.root / "register.sqlite3", request, task_queue=queue)
                 return await handle.result()

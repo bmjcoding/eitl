@@ -44,10 +44,12 @@ def test_the_founding_set_needs_three_people_including_the_lead(tmp_path):
     with pytest.raises(Refused, match="once"):  # one person twice, here under a second login
         adopt(reg, world.founding, ("ana@sso",))
     raw = sqlite3.connect(world.root / "register.sqlite3", isolation_level=None)
-    with pytest.raises(sqlite3.DatabaseError, match="each person signs a founding membership once"):
+    for person in ("ben", "eng"):  # by hand: ben again (and as lead), an engineer as lead
         raw.execute("INSERT INTO decisions (request_id, kind, ref, person, capacity, decision, reason, at) "
-                    "VALUES ('x', 'golden_founding', ?, 'ben', 'lead', 'approve', '', 'now')", (world.founding,))
+                    "VALUES (?, 'golden_founding', ?, ?, 'lead', 'approve', '', 'now')",
+                    (f"x-{person}", world.founding, person))
     raw.close()
+    assert reg._founding_status(world.founding, "refunds") == {"signers": ["ana", "ben"], "adopted": False}
     assert adopt(reg, world.founding, ("cat",))[-1] == {"signers": ["ana", "ben", "cat"], "adopted": False}
     assert not gate(world, ruling_id).passed  # three people, no lead: not active
     assert reg.founding("refunds") is None
@@ -76,10 +78,12 @@ def test_membership_changes_need_two_distinct_people_and_ship_as_a_patch(tmp_pat
     with pytest.raises(Refused, match="self_validation"):  # the same person under a second login
         reg.sign_golden_change(change, actor="ana@sso", request_id=rid())
     raw = sqlite3.connect(world.root / "register.sqlite3", isolation_level=None)
-    with pytest.raises(sqlite3.DatabaseError, match="proposed by one person and validated by another"):
+    for person in ("ana", "eng"):  # by hand: the proposer, an engineer; neither counts nor blocks
         raw.execute("INSERT INTO decisions (request_id, kind, ref, person, capacity, decision, reason, at) "
-                    "VALUES ('x', 'golden_change', ?, 'ana', 'validator', 'approve', '', 'now')", (change,))
+                    "VALUES (?, 'golden_change', ?, ?, 'validator', 'approve', '', 'now')",
+                    (f"x-{person}", change, person))
     raw.close()
+    assert next(c for c in reg.golden_changes("refunds") if c["id"] == change)["status"] == "proposed"
     with pytest.raises(Refused, match="role"):
         reg.sign_golden_change(change, actor="eng", request_id=rid())
 

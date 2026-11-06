@@ -49,6 +49,7 @@ from temporalio.worker import Worker
 
 from eitl.effects import DIGEST, ID, NAME, OUTSIDE_TEMPORAL, dto, reconcile_attempts
 from eitl.evaluation import PluginSubmit
+from eitl.evidence import record
 from eitl.gates import NoEvidence
 from eitl.identity import LocalIdentities
 from eitl.ids import timestamp, utc_now
@@ -65,6 +66,8 @@ from .workflows import (
     CutoffRequest,
     Deploy,
     DeployRequest,
+    EngineeringRequest,
+    EngineeringRun,
     Expedite,
     ExpediteRequest,
     NoiseFloor,
@@ -91,10 +94,12 @@ SHAPES = {
     NoiseFloorRequest: {"profile": NAME, "profile_version": int, "base_ref": DIGEST,
                         "golden_ref": DIGEST, "reference": DIGEST, "k": int},
     ReleaseRequest: {"profile": NAME, "profile_version": int, "period": PERIOD, "head": f"({SHA})?"},
+    EngineeringRequest: {"profile": NAME, "profile_version": int, "patch_id": DIGEST, "base_ref": DIGEST,
+                         "patch_set_id": DIGEST},
     DeployRequest: {"profile": NAME, "from_build": SHA, "to_build": SHA, "ruleset": DIGEST, "command": NAME},
     ExpediteRequest: {"profile": NAME, "ruling_id": ID, "subject_id": DIGEST},
 }
-WORKFLOWS = [ApprovalRun, NoiseFloor, ReleaseCandidate, Deploy, Expedite, Cutoff, StalenessQueue]
+WORKFLOWS = [ApprovalRun, NoiseFloor, ReleaseCandidate, EngineeringRun, Deploy, Expedite, Cutoff, StalenessQueue]
 
 
 class SweepFailed(Exception):
@@ -264,12 +269,20 @@ async def run_worker(client: Client, activities: Activities, register_path, *,
 
 
 def check_request(request, register_path) -> None:
-    """Every field has its shape, and an approval request matches its ruling."""
+    """Every field has its shape, an approval request matches its ruling, and an
+    engineering run's patch set is exactly its patch's."""
     dto(asdict(request), SHAPES[type(request)])
-    if not isinstance(request, ApprovalRequest):
+    if not isinstance(request, ApprovalRequest | EngineeringRequest):
         return
     reg = Register(register_path, identities=LocalIdentities({}), gates=NoEvidence())
     try:
+        if isinstance(request, EngineeringRequest):
+            patch = reg.record(request.patch_id, "engineering_patch")
+            if (patch is None or (patch["profile"], patch["profile_version"]) != (
+                    request.profile, request.profile_version)
+                    or record("patch_set", {"patches": patch["patches"]})["id"] != request.patch_set_id):
+                raise ValueError("the request doesn't match the engineering patch it names")
+            return
         content = reg.ruling_content(request.ruling_id, request.ruling_version)
         ruling = reg.get(request.ruling_id) if content else None
         if (content is None or content["triggering_case"] != request.triggering_case
@@ -309,6 +322,12 @@ async def start_noise_floor(client: Client, register_path, request: NoiseFloorRe
 async def start_release_candidate(client: Client, register_path, request: ReleaseRequest, *,
                                   task_queue: str = TASK_QUEUE, plugin: Callable | None = None) -> WorkflowHandle:
     return await _start(client, register_path, "ReleaseCandidate", request, task_queue=task_queue,
+                        plugin=plugin)
+
+
+async def start_engineering_run(client: Client, register_path, request: EngineeringRequest, *,
+                                task_queue: str = TASK_QUEUE, plugin: Callable | None = None) -> WorkflowHandle:
+    return await _start(client, register_path, "EngineeringRun", request, task_queue=task_queue,
                         plugin=plugin)
 
 

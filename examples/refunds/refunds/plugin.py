@@ -52,7 +52,7 @@ DATA_FILES = ("rules/refunds.toml", "prompts/classify.md", "cases/cases.jsonl",
               "expected/answer_key.jsonl", "config/eitl/profile.toml", "config/eitl/golden.toml")
 # The one platform module the target's code imports, vendored into the tree.
 VENDORED = {"vendor/eitl/__init__.py": "__init__.py", "vendor/eitl/providers.py": "providers.py"}
-PATCH_KINDS = {"rules/": "rules", "prompts/": "prompt"}
+PATCH_KINDS = {"rules/": "rules", "prompts/": "prompt", "refunds/": "code"}
 MAX_PATCH_BYTES = 64 * 1024
 MAX_REPEATS = 10
 GRADED_FIELDS = ("decision", "reason_code")
@@ -470,7 +470,11 @@ class RefundsPlugin:
         if not isinstance(patch, dict) or set(patch) != {"kind", "path", "base_digest", "content"}:
             return "a patch has kind, path, base_digest and content"
         path = patch["path"]
-        if not isinstance(path, str) or not self._profile.allows_path(path):
+        # A ruling's paths (the experts' allowlist) or an engineering patch's: which
+        # one a patch set may use is the register's to decide (rulings: their
+        # route's kinds; engineering patches: code only).
+        if not isinstance(path, str) or not (self._profile.allows_path(path) or (
+                self._profile.engineering_allows(path) and path not in DATA_FILES)):
             return "patch path is outside the profile allowlist"
         if path not in base:
             return f"{path}: patches change existing files only"
@@ -1053,13 +1057,43 @@ class RefundsPlugin:
             raise PluginRefused("stale_revision", "the answer key moved since the revision was proposed")
         new = {"case_id": case_id, "rev_id": rev_id, "content_hash": digest(value), "expected": value,
                "ruling_id": manifest["ruling_id"], "policy_version": manifest["policy_version"],
-               "supersedes": entry["rev_id"]}
+               "supersedes": entry["rev_id"]} | (
+                   {"correction_id": manifest["correction_id"]} if manifest.get("correction_id") else {})
         text = "".join(json.dumps(new if e is entry else e, sort_keys=True) + "\n" for e in entries)
         ref = self._put_tree({p: self._blob(d) for p, d in tree.items()}
                              | {"expected/answer_key.jsonl": text.encode()})
         log.info("materialised %s", rev_id)
         return {"rev_id": rev_id, "content_hash": new["content_hash"], "answer_key_ref": ref,
                 "reverts_to": answer_key_ref}
+
+    def restore_revision(self, manifest: dict, *, answer_key_ref: str, from_ref: str) -> dict:
+        """Undo one materialised revision on `answer_key_ref`: that case's line goes
+        back to what it was at `from_ref` (the tree the revision was written on),
+        and every other line stays. Refused unless the case still holds exactly the
+        revision the manifest made, and `from_ref` held exactly what it replaced."""
+        regressions = manifest.get("regressions") if isinstance(manifest, dict) else None
+        if not isinstance(regressions, list) or len(regressions) != 1:
+            raise PluginRefused("batch", "one revision at a time")
+        case_id = regressions[0]["case_id"]
+        rev_id = "rev_" + manifest["id"].removeprefix("sha256:")[:16]
+        tree = self._tree(answer_key_ref)
+        entries = [json.loads(line) for line in self._blob(tree["expected/answer_key.jsonl"]).decode().splitlines()]
+        old = {e["case_id"]: e for e in (json.loads(line) for line in self._file(
+            from_ref, "expected/answer_key.jsonl").decode().splitlines())}.get(case_id)
+        current = [e for e in entries if e["case_id"] == case_id]
+        if (len(current) != 1 or (current[0]["rev_id"], current[0]["content_hash"]) != (
+                rev_id, manifest["new_content_hash"]) or old is None
+                or {"rev_id": old["rev_id"], "content_hash": old["content_hash"]} != manifest["old"]):
+            raise PluginRefused("stale_revision", "the case's answer changed since; it can't be restored alone")
+        text = "".join(json.dumps(old if e is current[0] else e, sort_keys=True) + "\n" for e in entries)
+        ref = self._put_tree({p: self._blob(d) for p, d in tree.items()} | {"expected/answer_key.jsonl": text.encode()})
+        return {"answer_key_ref": ref}
+
+    def expected_revision(self, case_id: str, *, ref: str) -> dict | None:
+        """Which expected answer a case has at a ref: its revision id and content
+        hash, never the value. What an answer key correction says it replaces."""
+        entry = self._answer_key(ref).get(case_id) if isinstance(case_id, str) else None
+        return {"rev_id": entry["rev_id"], "content_hash": entry["content_hash"]} if entry else None
 
     def _usage(self, u: dict) -> dict:
         """Model usage an attempt reported. The target wrote it, so each id is

@@ -283,12 +283,15 @@ def test_a_forged_full_run_never_lets_a_candidate_merge(shop):
     shop.build("2026-W45")
     run = reg.record(shop.full_run("2026-W45"), "release_run")
     reference = reg.record(run["baseline_id"], "baseline")
-    again = record_arm(reg, "candidate", check_id=reference["reference"]["check_id"],
-                       operation_record_ids=reference["operation_record_ids"], grading_ids=reference["grading_ids"],
-                       policy=policy_for(reg, "refunds", 1), case_ids=reference["case_ids"])
+    with pytest.raises(ValueError, match="wasn't submitted for this arm's check"):  # refused when recorded...
+        record_arm(reg, "candidate", check_id=reference["reference"]["check_id"],
+                   operation_record_ids=reference["operation_record_ids"], grading_ids=reference["grading_ids"],
+                   policy=policy_for(reg, "refunds", 1), case_ids=reference["case_ids"])
+    again = record("candidate", {k: v for k, v in reference.items() if k not in ("id", "kind")})  # ...or not
     forged = record("release_run", {**{k: v for k, v in run.items() if k not in ("id", "kind")},
-                                    "candidate_id": again})
-    reg.record_evidence([forged, value_report(forged, reg)], request_id=rid())
+                                    "candidate_id": again["id"]})
+    reg.record_evidence([again, forged], request_id=rid())
+    reg.record_evidence([value_report(forged, reg)], request_id=rid())
     shop.review("2026-W45")
     with pytest.raises(Refused, match="release run undecided"):
         reg.merge_release("refunds", "2026-W45", actor="eng")

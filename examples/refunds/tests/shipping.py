@@ -1,6 +1,7 @@
 """Shipping in-process: the target's repository, the branch builder, the release's
-full run, drained deploys and expedites, through the same steps the
-ReleaseCandidate, ReleaseRun, Deploy and Expedite workflows take."""
+full run, an engineering patch's full run, drained deploys and expedites, through
+the same steps the ReleaseCandidate, EngineeringRun, Deploy and Expedite
+workflows take."""
 
 import uuid
 from contextlib import closing
@@ -23,7 +24,7 @@ from eitl.git import Repo
 from eitl.identity import DEVELOPMENT_SIGNING
 from eitl.ids import timestamp, utc_now
 from eitl.register import Register
-from eitl.release import MAIN, GitRef, GitShipping, branch, move, record_release_run
+from eitl.release import MAIN, GitRef, GitShipping, branch, move, record_engineering_run, record_release_run
 from eitl.canonical import digest
 from flow import IDENTITIES, World
 
@@ -94,13 +95,44 @@ class Shop:
     def full_run(self, period: str) -> str:
         """The head against the release reference (main), both graded against the
         head's answer key, over the head's governed membership."""
-        reg, world = self.reg, self.world
+        reg = self.reg
         rc = reg.release_candidate("refunds", period)
         head, main = rc.head, rc.main
         workflow_id = f"release-run/{period}/{head['commit']}"
-        scope = f"release/refunds/{period}"
-        reg.ledger.reserve(scope, workflow_id)
+        reg.ledger.reserve(f"release/refunds/{period}", workflow_id)
         cases = golden.split(reg.record(head["membership"], "golden")["membership"])[0]
+        checks, arms = self._compare(workflow_id, f"release/refunds/{period}", cases, head["ref"],
+                                     {"reference": (main["ref"], []), "candidate": (head["ref"], [])})
+        run = record_release_run(
+            reg, profile=PROFILE, period=period, workflow_id=workflow_id,
+            head={"commit": head["commit"], "ref": head["ref"]}, checks=checks, baseline_id=arms["baseline"],
+            candidate_id=arms["candidate"], created_at=timestamp(utc_now()).replace("Z", "+00:00"))
+        reg.ledger.release(workflow_id)
+        return run
+
+    def engineering_run(self, patch_id: str) -> str:
+        """An engineering patch's full run, as the EngineeringRun workflow takes it:
+        the release base against the patch on it, over the base's governed
+        membership, both graded against the base's answer key."""
+        reg = self.reg
+        base = reg.release_base("refunds")
+        workflow_id = f"engineering-run/{patch_id}/{base['ref']}"
+        scope = f"engineering/refunds/{patch_id}"
+        reg.ledger.reserve(scope, workflow_id)
+        checks, arms = self._compare(workflow_id, scope, golden.split(base["membership"])[0], base["ref"], {
+            "reference": (base["ref"], []),
+            "candidate": (base["ref"], reg.record(patch_id, "engineering_patch")["patches"])})
+        run = record_engineering_run(
+            reg, patch_id=patch_id, workflow_id=workflow_id, base=base, checks=checks,
+            baseline_id=arms["baseline"], candidate_id=arms["candidate"],
+            created_at=timestamp(utc_now()).replace("Z", "+00:00"))
+        reg.ledger.release(workflow_id)
+        return run
+
+    def _compare(self, workflow_id, scope, cases, answer_key_ref, trees) -> tuple[dict, dict]:
+        """Both checks (base and patches), then the baseline and candidate arms, each
+        submitted, driven and graded against `answer_key_ref`, as _Run._compare does."""
+        reg, world = self.reg, self.world
         policy = policy_for(reg, "refunds", 1)
         crits = [c["id"] for c in policy.required]
 
@@ -110,8 +142,8 @@ class Shop:
                                 kind=target.name, request=request, deadline=None)
 
         checks = {name: effect(f"check/{name}", PluginCheck(world.plugin),
-                               {"base_ref": ref, "patch_set_id": store_patches(reg, [])})[1]
-                  for name, ref in (("reference", main["ref"]), ("candidate", head["ref"]))}
+                               {"base_ref": ref, "patch_set_id": store_patches(reg, patches)})[1]
+                  for name, (ref, patches) in trees.items()}
         arms = {}
         for arm, check, kind in (("baseline", checks["reference"], "baseline"),
                                  ("candidate", checks["candidate"], "dry_run")):
@@ -123,16 +155,10 @@ class Shop:
                 "tier": "full"})
             with closing(world.plugin()) as plugin:
                 op = drive(reg, plugin, parent_key=key, operation_id=submitted["operation_id"])
-                graded = grade(reg, plugin, operation_id=submitted["operation_id"], answer_key_ref=head["ref"])
+                graded = grade(reg, plugin, operation_id=submitted["operation_id"], answer_key_ref=answer_key_ref)
             arms[arm] = record_arm(reg, arm, check_id=check["check_id"], operation_record_ids=[
                 op["operation_record_id"]], grading_ids=[graded["grading_id"]], policy=policy, case_ids=cases)
-        run = record_release_run(
-            reg, profile=PROFILE, period=period, workflow_id=workflow_id,
-            head={"commit": head["commit"], "ref": head["ref"]},
-            checks={k: v["check_id"] for k, v in checks.items()}, baseline_id=arms["baseline"],
-            candidate_id=arms["candidate"], created_at=timestamp(utc_now()).replace("Z", "+00:00"))
-        reg.ledger.release(workflow_id)
-        return run
+        return {k: v["check_id"] for k, v in checks.items()}, arms
 
     def ship(self, period: str):
         self.full_run(period)

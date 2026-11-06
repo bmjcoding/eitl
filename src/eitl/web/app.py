@@ -38,7 +38,7 @@ from importlib import resources
 from urllib.parse import parse_qsl
 
 from ..canonical import digest
-from ..identity import DEVELOPMENT_SIGNING, roles_from, signing_intent
+from ..identity import DEVELOPMENT_SIGNING, EXPERTS, roles_from, signing_intent
 from ..ledger import LedgerRefused
 from ..register import Refused
 from . import html as H
@@ -608,6 +608,15 @@ def queues(app: App, req: Request, profile: str):
         "invariant_proposals": reg.invariant_proposals(profile),
         "stale_golden_cases": reg.staleness_queue(profile),
         "golden_changes": [c for c in reg.golden_changes(profile) if c["status"] == "proposed"],
+        # The lead's per-case sign-offs on engineering patches (never their own), and
+        # golden answer key corrections awaiting a different expert: read here, signed
+        # through the register's commands.
+        "engineering_signoffs": [q for q in reg.engineering_signoff_queue(profile)
+                                 if "expert_lead" in roles and q["opened_by"] != s.person],
+        "corrections_to_validate": [
+            {k: c[k] for k in ("id", "case_id", "field", "statement", "expected", "old", "author", "manifest_id")}
+            for c in reg.answer_key_corrections(profile)
+            if c["status"] == "proposed" and c["author"] != s.person and roles & EXPERTS],
         "release_candidate": (rc.id if (rc := reg.open_release(profile)) else None),
     }
     for p in data["invariant_proposals"]:
@@ -638,6 +647,14 @@ def queues(app: App, req: Request, profile: str):
         [H.h("div", H.pretty({k: c[k] for k in ("op", "case_id", "from", "to")}),
              H.form(H.path("golden", c["id"], "sign"), s.csrf, "Validate (signs in again)"))
          for c in data["golden_changes"]] or H.h("p", "Nothing here."),
+        H.h("h2", "Engineering patches awaiting the lead's sign-off"),
+        [H.h("div", H.h("p", q["change"], ": ", q["summary"], " (", q["id"], ", run ", q["run_id"], ")"),
+             H.table(("Moved case", "Manifest", "Outcome"),
+                     [(m["case_id"], m["id"], H.pretty(m["outcome"])) for m in q["moves"]]))
+         for q in data["engineering_signoffs"]] or H.h("p", "Nothing here."),
+        H.h("h2", "Answer key corrections to validate"),
+        [H.h("div", H.h("p", c["case_id"], ": ", c["statement"], " (by ", c["author"], ")"), H.pretty(c["expected"]))
+         for c in data["corrections_to_validate"]] or H.h("p", "Nothing here."),
         H.h("h2", "Release candidate"),
         H.link(H.path("profiles", profile, "release"), data["release_candidate"]) if data["release_candidate"]
         else H.h("p", "None open."),

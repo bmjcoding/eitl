@@ -339,10 +339,11 @@ def test_only_intended_regressions_are_signed_away_one_by_one_by_two_people(worl
         sign_revision(reg, one, "ana", "validator")
     with pytest.raises(Refused, match="each capacity once"):
         sign_revision(reg, one, "ana", "author")
-    with pytest.raises(sqlite3.DatabaseError, match="one intended regression"):
+    for n, person in enumerate(("ana", "eng")):  # by hand: the author, an engineer; neither counts nor blocks
         raw.execute("INSERT INTO decisions (request_id, kind, ref, person, capacity, decision, "
-                    "reason, at) VALUES ('z', 'revision_signature', ?, 'ana', 'validator', "
-                    "'approve', '', 'now')", (one["id"],))
+                    "reason, at) VALUES (?, 'revision_signature', ?, ?, 'validator', "
+                    "'approve', '', 'now')", (f"z{n}", one["id"], person))
+    assert reg._revision_signers(one["id"]) == {"author"}
     assert sign_revision(reg, one, "ben", "validator") == {"author", "validator"}
     raw.close()
 
@@ -473,6 +474,31 @@ def test_baselines_are_comparison_specific_and_reused_only_when_compatible(world
     assert arm_record("candidate", policy=policy, **inputs)["id"] != arm_record(
         "candidate", policy=narrower, **inputs)["id"]
     assert all(a["status"] == "succeeded" and a["inputs_digest"] for a in baseline["attempts"])
+
+
+def test_a_compatible_baseline_is_reused_whatever_else_its_checks_report(tmp_path):
+    """Two checks of one execution may differ beside passing: this target's check
+    attaches a fresh diagnostic id each time it passes, so the second evaluation's
+    reference check is another record. Its compatible baseline is still reused,
+    bound to the check it really ran, and both gates pass."""
+    world = make_world(tmp_path)
+    check_main = world.target / "refunds/check_main.py"
+    check_main.write_text(check_main.read_text().replace('    Path("out").mkdir()', (
+        '    results[next(iter(results))]["measurement_id"] = __import__("uuid").uuid4().hex\n'
+        '    Path("out").mkdir()')))
+    reg, evaluations, verdicts = world.register, [], []
+    for n in range(2):
+        patches = world.patches(RULING_RULES)
+        ruling_id = create_ruling(world, patches)
+        evaluation = evaluate(world, ruling_id, patches, workflow_id=f"diagnostics-{n}")
+        pin(world, ruling_id, evaluation)
+        clear(reg, ruling_id)
+        evaluations.append(reg.record(evaluation, "evaluation"))
+        verdicts.append(EvidenceGate().evaluate("validate", reg.subject(ruling_id).manifest, reg))
+    checks = [reg.record(e["reference_check_id"], "check") for e in evaluations]
+    assert evaluations[0]["baseline_id"] == evaluations[1]["baseline_id"]  # reused
+    assert checks[0]["id"] != checks[1]["id"] and checks[0]["execution_digest"] == checks[1]["execution_digest"]
+    assert [v.decision for v in verdicts] == [Decision.PASS, Decision.PASS], verdicts[1].reasons
 
 
 def test_a_cached_tier_request_runs_full_and_records_why(world):
