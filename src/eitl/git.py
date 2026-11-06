@@ -18,6 +18,7 @@ effect, and it is a compare-and-swap.
 import hashlib
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 IDENTITY = {"name": "eitl-platform", "email": "platform@eitl.invalid", "date": "1970-01-01T00:00:00Z"}
@@ -38,6 +39,10 @@ def pull(profile: str, period: str) -> str:
 
 class GitError(Exception):
     """git refused: the command ran and said no."""
+
+
+class RevertConflict(Exception):
+    """A commit can't be undone on main without undoing something since: refused."""
 
 
 def _env() -> dict:
@@ -86,6 +91,29 @@ class Repo:
         if not (self.path / "objects" / sha[:2] / sha[2:]).exists():
             self.git("hash-object", "-w", "--stdin", data=data)
         return sha
+
+    def undo(self, path: str, before: str | None, mine: str | None, now: str | None) -> str | None:
+        """One file's content once a commit's change to it (`before` -> `mine`) is
+        undone on top of `now`, a three-way merge that keeps every change since;
+        None if the file goes. A change since that touches the same lines is a
+        RevertConflict."""
+        if now == mine:
+            return before
+        if now == before:
+            return now  # undone already
+        if None in (before, mine, now):
+            raise RevertConflict(f"{path} was added, removed or changed again since")
+        blobs = self.read_blobs([before, mine, now])
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, sha in (("now", now), ("mine", mine), ("before", before)):
+                (Path(tmp) / name).write_bytes(blobs[sha])
+            done = subprocess.run(["git", "merge-file", "-p", "now", "mine", "before"], capture_output=True,
+                                  env=_env(), cwd=tmp, timeout=TIMEOUT_S, check=False)
+        if 0 < done.returncode < 128:
+            raise RevertConflict(f"{path} changed since in the same place")
+        if done.returncode:
+            raise GitError(f"git merge-file exited {done.returncode}")
+        return self.blob(done.stdout)
 
     def read_blobs(self, shas) -> dict[str, bytes]:
         """Many blobs in one call."""

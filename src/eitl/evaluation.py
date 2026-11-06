@@ -32,6 +32,7 @@ from .evidence import (
     Policy,
     Reviewer,
     arm_record,
+    bound_arm,
     classify_plan,
     expected_revisions,
     noise_floor,
@@ -42,6 +43,15 @@ from .evidence import (
 )
 from .plugin import TERMINAL, PluginRefused
 
+
+
+def _need(register):
+    def need(record_id, kind):
+        found = register.record(record_id, kind)
+        if found is None:
+            raise ValueError(f"{kind} {record_id} is missing")
+        return found
+    return need
 
 
 def policy_for(register, profile: str, version: int) -> Policy:
@@ -223,9 +233,11 @@ def record_arm(register, kind: str, *, check_id: str, operation_record_ids: list
     submitted = register.submissions(ops)
     if set(submitted) != ops:
         raise ValueError("every operation in an arm is submitted through a recorded effect")
-    arm = arm_record(kind, check=register.record(check_id, "check"), operations=operations,
+    check = register.record(check_id, "check")
+    arm = arm_record(kind, check=check, operations=operations,
                      gradings=[register.record(g, "grading") for g in grading_ids],
                      policy=policy, case_ids=case_ids, source_effects=list(submitted.values()))
+    bound_arm(register, _need(register), arm, kind, check, policy)  # what every gate will check, now
     keep(register, [arm])
     return arm["id"]
 

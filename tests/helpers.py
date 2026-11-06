@@ -18,17 +18,20 @@ from eitl.schema import Profile
 # The refunds target's own triage vocabulary and routing.
 TARGET = Path(__file__).resolve().parents[1] / "examples" / "refunds"
 TRIAGE = tomllib.loads((TARGET / "config/eitl/profile.toml").read_text())["triage"]
-PROFILE = Profile("refunds", 1, ("region", "product"), ("rules/*.toml", "prompts/*.md"), triage=TRIAGE)
+PROFILE = Profile("refunds", 1, ("region", "product"), ("rules/*.toml", "prompts/*.md"), triage=TRIAGE,
+                  engineering_allowlist=("refunds/*.py",))
 OTHER = Profile("other", 1, ("region",), ("rules/*.toml",), triage=TRIAGE)
 
 # ana, ben: experts. lee: expert and expert lead. eng: engineer. bot: platform.
 # out, oli: experts, but only in another profile. ana@sso is a second login for ana.
+# lea: an engineer who is also an expert lead.
 IDENTITIES = LocalIdentities(
     {
         "ana": {"refunds": ["expert"]},
         "ben": {"refunds": ["expert"]},
         "lee": {"refunds": ["expert", "expert_lead"]},
         "eng": {"refunds": ["engineer"]},
+        "lea": {"refunds": ["engineer", "expert", "expert_lead"]},
         "bot": {"refunds": ["platform"]},
         "out": {"other": ["expert"]},
         "oli": {"other": ["expert"]},
@@ -76,16 +79,24 @@ MAIN = "c" * 40  # source control's main commit; its tree is BASE
 
 class FakeShipping:
     """A source-control boundary for register tests: commits are names, and what a
-    commit is (its tree's ref and membership) is derived here from the commit."""
+    commit is (its tree's ref and membership) is derived here from the commit. An
+    engineering patch's commit is the tree its full run ran."""
+
+    def __init__(self):
+        self.trees = {}
 
     def head(self, profile):
         return MAIN
 
     def describe(self, profile, commit):
-        return {"ref": BASE if commit == MAIN else digest(commit), "membership": MEMBERSHIP}
+        return {"ref": BASE if commit == MAIN else self.trees.get(commit, digest(commit)), "membership": MEMBERSHIP}
 
     def build(self, register, profile, item, parent):
-        return digest(f"{parent['commit']}+{item['id']}")[7:47]
+        commit = digest(f"{parent['commit']}+{item['id']}")[7:47]
+        if item["kind"] == "engineering_patch":
+            run = register.record(register.engineering_patch(item["id"])["run_id"], "engineering_run")
+            self.trees[commit] = register.record(run["candidate_check_id"], "check")["candidate_ref"]
+        return commit
 
     def revert(self, register, profile, ruling_id, main):
         return digest(f"revert {ruling_id} on {main['commit']}")[7:47]
@@ -101,7 +112,8 @@ class FakePlugin:
     CASES = {
         "refunds": {"case_8f2c": {"region": "EU", "product": "subscription"},
                     "case_9a1d": {"region": "US", "product": "hardware"},
-                    "case_7b00": {"region": "EU"}},  # its view doesn't show the product
+                    "case_7b00": {"region": "EU"},  # its view doesn't show the product
+                    "case_5e00": {"region": "EU", "product": "hardware"}},  # not a golden case
         "other": {"case_0th3": {"region": "EU"}},
     }
     FILES = {"rules/refunds.toml": ("rules", "cap = 500\n"), "prompts/classify.md": ("prompt", "Classify.\n")}
@@ -122,6 +134,9 @@ class FakePlugin:
             raise PluginRefused("unknown_case", "no such case in this profile")
         return {"case_id": case_id, "view": {"case_id": case_id, **self.CASES[self.profile][case_id]},
                 "redacted": ["message"], "grades": []}
+
+    def expected_revision(self, case_id, *, ref):
+        return {"rev_id": f"rev_{case_id}_1", "content_hash": digest(case_id)}
 
     def get_artifacts(self, ref, *, actor):
         return {path: {"digest": digest_bytes(text.encode()), "kind": kind, "text": text}

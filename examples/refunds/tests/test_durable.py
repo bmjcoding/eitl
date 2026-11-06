@@ -2,6 +2,7 @@
 retries, overlapping attempts, duplicate starts, closures and lost answers."""
 
 import asyncio
+import random
 import uuid
 from contextlib import closing
 
@@ -15,8 +16,10 @@ from durable_support import keep_history, local_env, running  # noqa: E402
 from eitl.durable.activities import Activities  # noqa: E402
 from eitl.durable.worker import start_approval_run  # noqa: E402
 from eitl.durable.workflows import ApprovalRequest  # noqa: E402
+from eitl.effects import effect_key  # noqa: E402
 from eitl.evaluation import store_patches  # noqa: E402
-from flow import RULING_RULES, create_ruling, make_world, pin  # noqa: E402
+from flow import GOLDEN, RULING_RULES, create_ruling, make_world, pin  # noqa: E402
+from refunds.fake_model import NoisyKeywordModel  # noqa: E402
 
 pytestmark = pytest.mark.temporal
 
@@ -349,15 +352,28 @@ def test_the_noise_floor_flags_the_seeded_nondeterministic_model_and_not_the_det
 
     # An approval run on the noisy target: three repeats can't prove determinism, so
     # undecided cases are extended to k = 5 and then 10, and the floor is pinned.
+    # Each attempt's draw is named by its submission's key, so the draws are
+    # arranged, not left to chance: the ruling is one whose baseline flips some
+    # golden case in some but not all of its three repeats (each flip changes that
+    # case's decision), so no pair can classify at k = 3 and the run must extend.
+    def mixed(key):
+        return any(len({random.Random(f"{key}/{case}/{n}").randrange(100) < NoisyKeywordModel.FLIP_PERCENT
+                        for n in range(3)}) > 1 for case in GOLDEN)
     patches = world.patches(RULING_RULES)
-    ruling_id = create_ruling(world, patches)
-    req = request_for(world, ruling_id, patches)
+    for _ in range(20):
+        ruling_id = create_ruling(world, patches)
+        req = request_for(world, ruling_id, patches)
+        if mixed(key := effect_key("default", req.workflow_id, "submit/baseline/0")):
+            break
+    else:
+        raise AssertionError("no ruling with mixed baseline draws among 20")
 
     async def approve(client, queue):
         handle = await start_approval_run(client, world.root / "register.sqlite3", req, task_queue=queue)
         return await handle.result()
     evaluation = world.register.record(run_with_worker(world, approve), "evaluation")
     assert evaluation["noise_floor_id"] == floors["noisy"]["id"]
+    assert key in world.register.record(evaluation["baseline_id"], "baseline")["source_effects"]  # as arranged
     candidate = world.register.record(evaluation["candidate_evidence_id"], "candidate")
     per_case = {}
     for attempt in candidate["attempts"]:

@@ -111,6 +111,24 @@ class ReleaseRequest:
 
 
 @dataclass(frozen=True)
+class EngineeringRequest:
+    """An engineering patch's full run: the release base against the patch on it."""
+    profile: str
+    profile_version: int
+    patch_id: str
+    base_ref: str
+    patch_set_id: str
+
+    @property
+    def scope(self) -> str:
+        return f"engineering/{self.profile}/{self.patch_id}"
+
+    @property
+    def workflow_id(self) -> str:
+        return "eitl/engineering/" + digest(asdict(self))
+
+
+@dataclass(frozen=True)
 class DeployRequest:
     """A drained deploy of `to_build` over `from_build`; rollback swaps them."""
     profile: str
@@ -380,6 +398,37 @@ class ReleaseCandidate(_Run):
             "baseline_id": ids["baseline"], "candidate_id": ids["candidate"],
             "created_at": workflow.now().isoformat()})
         return recorded["release_run_id"]
+
+
+@workflow.defn
+class EngineeringRun(_Run):
+    """An engineering patch's full run: check the base and the patch on it, then
+    the same arms as an approval run (a compatible completed baseline reused,
+    undecided cases extended to k = 5, then 10) over every non-stale golden case of
+    the base, both graded against the base's answer key, and the run record. The
+    register derives what it moved; the lead signs off each of those cases."""
+
+    @workflow.run
+    async def run(self, req: EngineeringRequest) -> str:
+        return await self._guarded(self._run(req))
+
+    async def _run(self, req: EngineeringRequest) -> str:
+        plan = await self._step("plan", {"profile": req.profile, "version": req.profile_version,
+                                         "golden_ref": req.base_ref, "triggering_case": None})
+        checks = {}
+        for name, patch_set_id in (("reference", EMPTY_PATCH_SET["id"]), ("candidate", req.patch_set_id)):
+            checks[name] = await self._effect(f"check/{name}", "plugin.check", req.scope,
+                                              {"base_ref": req.base_ref, "patch_set_id": patch_set_id})
+            if not checks[name]["passed"]:
+                raise ApplicationError("check_failed", non_retryable=True)
+        _, ids = await self._compare(scope=req.scope, tier="full", answer_key_ref=req.base_ref, checks=checks,
+                                     plan=plan, profile=req.profile, version=req.profile_version)
+        recorded = await self._step("record_engineering_run", {
+            "patch_id": req.patch_id, "base_ref": req.base_ref,
+            "check_ids": {k: v["check_id"] for k, v in checks.items()},
+            "baseline_id": ids["baseline"], "candidate_id": ids["candidate"],
+            "created_at": workflow.now().isoformat()})
+        return recorded["engineering_run_id"]
 
 
 @workflow.defn

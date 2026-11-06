@@ -21,6 +21,10 @@ GATES = ("propose", "validate", "expedite", "release", "merge")
 # A release's full run against the release reference, asked at merge: the subject
 # is the run record, not a ruling's.
 FULL_RUN = "full_run"
+# An engineering patch's full run on the base it ships on, asked when it is queued,
+# built and merged: the subject is {patch, run, base}. Who saw each outcome it
+# moves, the register checks itself.
+ENGINEERING = "engineering"
 
 
 class Decision(StrEnum):

@@ -23,7 +23,7 @@ from eitl.identity import LocalIdentities
 from eitl.ids import timestamp
 from eitl.ledger import LedgerRefused
 from eitl.register import Refused, Register
-from eitl.release import MAIN, GitRef, GitShipping, branch, move, pull, record_release_run
+from eitl.release import MAIN, GitRef, GitShipping, branch, move, pull, record_engineering_run, record_release_run
 
 
 def bounded(fn):
@@ -64,12 +64,15 @@ class _NoJudge:
 class Activities:
     def __init__(self, register_path, plugin: Callable, *, reviewer: Reviewer | None = None,
                  targets: Iterable[Target] = (), reader: str = "bot", identities=None, gates=None,
-                 repo=None, coordinator=None, client=None, task_queue: str | None = None):
+                 repo=None, coordinator=None, client=None, task_queue: str | None = None, signing=None):
         self._path = register_path
         self._plugin = plugin
         self._reviewer = reviewer or Reviewer(_NoJudge(), model="none", prompt="", version="0")
         self._reader = reader  # the platform principal: reads redacted case views, runs register commands
         self._identities, self._gates = identities or LocalIdentities({}), gates or NoEvidence()
+        # The register's signing policy. Activities sign nothing, but which approvals
+        # count depends on it (a development signature only under DEVELOPMENT_SIGNING).
+        self._signing = signing
         self._repo, self._coordinator = repo, coordinator  # source control and the deploy coordinator
         self._client, self._queue = client, task_queue  # to start the cutoff's release candidate
         shipping = (CoordinatorDeploy(coordinator, heartbeat=activity.heartbeat),) if coordinator else ()
@@ -82,13 +85,15 @@ class Activities:
         return [self.perform_effect, self.mark_unknown, self.plan, self.find_baseline,
                 self.drive, self.grade, self.record_arm, self.review,
                 self.record_evaluation, self.record_noise_floor, self.release_build, self.move_ref,
-                self.release_plan, self.record_release_run, self.expedite_check, self.expedite_deploy,
+                self.release_plan, self.record_release_run, self.record_engineering_run,
+                self.expedite_check, self.expedite_deploy,
                 self.expedite_complete,
                 self.deliver_staleness, self.start_release]
 
     def _register(self):
-        return closing(Register(self._path, identities=self._identities, gates=self._gates, shipping=(
-            GitShipping(self._repo, self._plugin, reader=self._reader) if self._repo else None)))
+        return closing(Register(self._path, identities=self._identities, gates=self._gates, signing=self._signing,
+                                shipping=(GitShipping(self._repo, self._plugin, reader=self._reader)
+                                          if self._repo else None)))
 
     # -- effects ---------------------------------------------------------------
 
@@ -253,6 +258,15 @@ class Activities:
                 reg, profile={"name": a["profile"], "version": a["version"]}, period=a["period"],
                 workflow_id=activity.info().workflow_id, head=a["plan"]["head"], checks=a["check_ids"],
                 baseline_id=a["baseline_id"], candidate_id=a["candidate_id"], created_at=a["created_at"])}
+
+    @activity.defn(name="record_engineering_run")
+    @bounded
+    def record_engineering_run(self, a: dict) -> dict:
+        with self._register() as reg:
+            return {"engineering_run_id": record_engineering_run(
+                reg, patch_id=a["patch_id"], workflow_id=activity.info().workflow_id, base={"ref": a["base_ref"]},
+                checks=a["check_ids"], baseline_id=a["baseline_id"], candidate_id=a["candidate_id"],
+                created_at=a["created_at"])}
 
     def _expedited(self, reg, a):
         ruling = reg.get(a["ruling_id"])

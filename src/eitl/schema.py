@@ -28,6 +28,9 @@ class Profile:
     evaluation: dict | None = None  # the evaluation policy (eitl.evidence.Policy)
     triage: dict | None = None  # sessions: fields, verdict and cause vocabulary, routing
     access: dict | None = None  # sign-in: role -> group names, and the level a signature needs
+    # Paths an engineering patch (a model swap, a dependency bump, a refactor) may
+    # change. Never the experts' allowlist: rules and prompts change only by ruling.
+    engineering_allowlist: tuple[str, ...] = ()
 
     def __post_init__(self):
         if not re.fullmatch(_SLUG, self.name):
@@ -38,6 +41,8 @@ class Profile:
             raise ValueError("triage: " + "; ".join(errors))
         if self.access is not None and (errors := access_errors(self.access)):
             raise ValueError("access: " + "; ".join(errors))
+        if not all(_safe_path(p) for p in self.engineering_allowlist):
+            raise ValueError("engineering_allowlist holds relative path patterns")
 
     @property
     def ref(self) -> dict:
@@ -57,6 +62,8 @@ class Profile:
             doc["triage"] = self.triage
         if self.access is not None:
             doc["access"] = self.access
+        if self.engineering_allowlist:
+            doc["engineering_allowlist"] = list(self.engineering_allowlist)
         return doc
 
     @classmethod
@@ -70,17 +77,28 @@ class Profile:
             doc.get("evaluation"),
             doc.get("triage"),
             doc.get("access"),
+            tuple(doc.get("engineering_allowlist", ())),
         )
 
     def allows_path(self, path: str) -> bool:
-        parts = path.split("/")
-        for pattern in self.patch_allowlist:
-            globs = pattern.split("/")
-            if len(globs) == len(parts) and all(
-                fnmatch.fnmatchcase(p, g) for p, g in zip(parts, globs, strict=True)
-            ):
-                return True
-        return False
+        """Inside the experts' patch allowlist: what a ruling may change."""
+        return _matches(self.patch_allowlist, path)
+
+    def engineering_allows(self, path: str) -> bool:
+        """What an engineering patch may change: its allowlist, never the experts'."""
+        return (_safe_path(path) and _matches(self.engineering_allowlist, path) and not self.allows_path(path)
+                and not path.startswith("config/eitl/"))  # the profile and golden membership are governed
+
+
+def _matches(patterns, path: str) -> bool:
+    parts = path.split("/")
+    for pattern in patterns:
+        globs = pattern.split("/")
+        if len(globs) == len(parts) and all(
+            fnmatch.fnmatchcase(p, g) for p, g in zip(parts, globs, strict=True)
+        ):
+            return True
+    return False
 
 
 def access_errors(access) -> list[str]:

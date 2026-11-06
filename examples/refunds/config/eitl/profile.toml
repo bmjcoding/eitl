@@ -4,6 +4,10 @@ version = 1
 protocol_version = "0.1"
 scope_dimensions = ["region", "product"]
 patch_allowlist = ["rules/*.toml", "prompts/*.md"]
+# What an engineering patch may change: the agent, its model and the rule
+# engine's code. Never the rules or the prompt (rulings change those), and never
+# the invariants, the check, the cases or the answer key.
+engineering_allowlist = ["refunds/agent.py", "refunds/fake_model.py", "refunds/policy.py"]
 invariants = [
   "denial_carries_reason_code",
   "over_cap_never_auto_approves",

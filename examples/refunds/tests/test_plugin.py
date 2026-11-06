@@ -99,10 +99,12 @@ def test_golden_membership_cannot_be_written_through_the_plugin(plugin):
     extras = public - set(OPERATIONS)
     # materialise_revision writes expected values (signed revisions), never membership;
     # export_tree writes inert git objects, never a ref; recover_attempts reads
-    # attempt receipts back, never membership.
+    # attempt receipts back, never membership; expected_revision reads a revision's
+    # id and hash; restore_revision undoes one signed revision's line, nothing else.
     assert extras == {"run_pending", "model_calls", "conformance_load_fixtures",
                       "conformance_remove_fixtures", "materialise_revision", "profile",
-                      "close", "export_tree", "import_tree", "recover_attempts"}
+                      "close", "export_tree", "import_tree", "recover_attempts", "expected_revision",
+                      "restore_revision"}
     golden = plugin.get_golden(plugin.describe()["source_ref"])
     assert len(golden["cases"]) == 50 and golden["version"] == 0
     assert "message" not in json.dumps(golden)

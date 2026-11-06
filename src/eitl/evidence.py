@@ -21,9 +21,10 @@ from datetime import datetime, timedelta
 from fractions import Fraction
 
 from .canonical import digest
-from .gates import FULL_RUN, Decision, GateResult
+from .gates import ENGINEERING, FULL_RUN, Decision, GateResult
 from .golden import split
 from .providers import ModelProvider, ModelRequest
+from .sessions import ruling_patches
 
 # The spec's proposed default rule. A profile ratifies it by naming it
 # (evaluation.k_rule); the thresholds themselves live here, not in profiles.
@@ -295,6 +296,74 @@ def arm_results(arm: dict, gradings: list[dict]) -> dict[tuple[str, str], list]:
     return out
 
 
+def bound_arm(source, need, arm: Mapping, kind: str, check: Mapping, policy: "Policy | None" = None) -> list[dict]:
+    """An arm as its receipts make it, never as it summarises itself: every
+    operation it names was submitted through a recorded effect whose request names
+    the arm's check and kind, and ran exactly the attempts that request planned;
+    the arm's reference, attempts and source effects are exactly what those
+    operations and submissions give; every operation is graded exactly once, from
+    its own execution evidence. Returns the gradings. Shared by every gate that
+    reads arms: a ruling's evaluation, a release's full run, an engineering run.
+
+    A candidate arm ran this comparison's own `check`, nothing else. A baseline may
+    be a completed one reused: its operations are bound to the passing check they
+    were really submitted for, which must be the same execution as `check` (a
+    patch-free check of the same tree, runtime, configuration and model route),
+    and the arm must be compatible as documented (baseline_compatibility: the same
+    execution, its true cases, its grader and answer key, and, when given, this
+    comparison's policy). Relabelling an arm changes none of what is checked."""
+    own = check
+    if kind == "baseline":
+        own = need(arm["reference"]["check_id"], "check")
+        if (not own.get("passed") or own.get("patch_digests") or own.get("execution_digest") != check["execution_digest"]
+                or own.get("candidate_ref") != check["candidate_ref"]):
+            raise _Undecided("the baseline wasn't run from a passing check of this comparison's execution")
+    operations = [need(o, "operation") for o in arm["operation_record_ids"]]
+    ops = [o["operation_id"] for o in operations]
+    submitted = source.submitted(ops)
+    if len(set(ops)) != len(ops) or set(submitted) != set(ops) or not ops:
+        raise _Undecided(f"the {kind} arm's operations aren't each submitted once through a recorded effect")
+    for o in operations:
+        request = submitted[o["operation_id"]]["request"] or {}
+        if (request.get("check_id") != own["id"] or request.get("kind") != SUBMITTED_AS[kind]
+                or sorted((a["case_id"], a["repeat"]) for a in o["attempts"])
+                != sorted((c, r) for c in request.get("case_ids", []) for r in range(request.get("repeats", 0)))):
+            raise _Undecided(f"a {kind} operation wasn't submitted for this arm's check, or ran other attempts")
+    gradings = [need(g, "grading") for g in arm["grading_ids"]]
+    evidence = {o["operation_id"]: o["evidence_id"] for o in operations}
+    if (arm["reference"] != {"check_id": own["id"], "execution_digest": own["execution_digest"],
+                             "source_ref": own["candidate_ref"]}
+            or arm["attempts"] != [{"operation_id": o["operation_id"], "case_id": a["case_id"], "repeat": a["repeat"],
+                                    "status": a["status"], "inputs_digest": a.get("inputs_digest")}
+                                   for o in operations for a in o["attempts"]]
+            or arm["source_effects"] != sorted(s["key"] for s in submitted.values())
+            or sorted(g["operation_id"] for g in gradings) != sorted(ops)
+            or any(g["evidence_id"] != evidence[g["operation_id"]] for g in gradings)):
+        raise _Undecided(f"the {kind} arm isn't what its operations, submissions and gradings give")
+    if kind == "baseline" and own["id"] != check["id"] and not _compatible(arm, gradings, check, policy):
+        raise _Undecided("the reused baseline isn't compatible with this comparison")
+    return gradings
+
+
+def _compatible(arm: Mapping, gradings: list[dict], check: Mapping, policy) -> bool:
+    """A reused baseline is what its compatibility says, for this comparison: its
+    cases are the cases it attempted, its answer key and grader are its gradings',
+    and its compatibility is recomputed from those, this comparison's execution and
+    (when given) this comparison's policy."""
+    if (set(arm["case_ids"]) != {a["case_id"] for a in arm["attempts"]}
+            or {g["answer_key_ref"] for g in gradings} != {arm["answer_key_ref"]}
+            or {g["grader_version"] for g in gradings} != {arm["grader_version"]}
+            or (policy is not None and arm["policy"] != {"version": policy.version, "digest": policy.digest})):
+        return False
+    return arm.get("compatibility") == digest({
+        "execution_digest": check["execution_digest"], "case_ids": sorted(arm["case_ids"]),
+        "policy": arm["policy"]["digest"], "answer_key_ref": arm["answer_key_ref"],
+        "grader_version": arm["grader_version"]})
+
+
+SUBMITTED_AS = {"baseline": "baseline", "candidate": "dry_run"}
+
+
 def case_outcomes(arm: dict, gradings: list[dict], field: str) -> dict[str, dict[str, int]]:
     """case -> {outcome: attempts}, from the graded field, successful attempts only."""
     ok = {(a["operation_id"], a["case_id"], a["repeat"]) for a in arm["attempts"]
@@ -431,6 +500,8 @@ class EvidenceSource:
     def tripwire_cleared(self, subject_id: str) -> bool: ...
     def unsettled_effects(self, workflow_id: str) -> list[str]: ...
     def submissions(self, operation_ids) -> dict[str, str]: ...
+    def submitted(self, operation_ids) -> dict[str, dict]:
+        """{operation id: {key, request}} of the recorded effects that submitted them."""
     def unsettled_under(self, keys) -> list[str]: ...
     def golden_governed(self, profile: str, membership_digest: str) -> bool:
         """Founding-adopted, or reached from it only by governed changes."""
@@ -454,6 +525,8 @@ class EvidenceGate:
     def evaluate(self, gate: str, subject: Mapping, source: EvidenceSource) -> GateResult:
         if gate == FULL_RUN:  # a release's full run, not a ruling's subject
             return release_gate(subject, source)
+        if gate == ENGINEERING:  # an engineering patch's full run
+            return engineering_gate(subject, source)
         failed, undecided = [], []
         try:
             self._evaluate(gate, subject, source, failed, undecided)
@@ -525,23 +598,15 @@ class EvidenceGate:
         # Both arms, their provenance, and one result per distinct execution.
         baseline = need(ctx["baseline_id"], "baseline")
         candidate = need(ctx["candidate_evidence_id"], "candidate")
-        if (baseline["reference"]["check_id"] != ctx["reference_check_id"]
-                or candidate["reference"]["check_id"] != ctx["check_evidence_id"]):
-            raise _Undecided("an arm was not run from the evaluation's checks")
         arms, pairs, outcomes = {}, {}, {}
-        for name, arm in (("baseline", baseline), ("candidate", candidate)):
+        for name, arm, check_id in (("baseline", baseline, ctx["reference_check_id"]),
+                                    ("candidate", candidate, ctx["check_evidence_id"])):
             if arm["grading_ids"] != ctx["grading"][name]:
                 raise _Undecided(f"the {name} arm's gradings are not the evaluation's")
-            arms[name] = [need(g, "grading") for g in arm["grading_ids"]]
+            arms[name] = bound_arm(source, need, arm, name, need(check_id, "check"), policy)
             for g in arms[name]:
                 if g["answer_key_ref"] != ctx["answer_key_ref"]:
                     raise _Undecided(f"a {name} grading used another answer key")
-            ops = {a["operation_id"] for a in arm["attempts"]}
-            submitted = source.submissions(ops)
-            if (sorted(g["operation_id"] for g in arms[name]) != sorted(ops) or set(submitted) != ops
-                    or sorted(submitted.values()) != arm["source_effects"]):
-                raise _Undecided(f"the {name} arm's operations are not each graded once and "
-                                 "submitted through a recorded effect")
             pairs[name] = arm_results(arm, arms[name])
             outcomes[name] = case_outcomes(arm, arms[name], policy.tripwire_outcome)
         if blocked := source.unsettled_under(baseline["source_effects"] + candidate["source_effects"]):
@@ -666,58 +731,63 @@ MIN_GROUP = 15  # non-stale cases a stratum needs before its group results are m
 UNAVAILABLE = "unavailable"
 
 
+def _needer(source: EvidenceSource):
+    def need(record_id, kind):
+        found = source.record(record_id, kind) if isinstance(record_id, str) else None
+        if found is None:
+            raise _Undecided(f"{kind} evidence {record_id} is missing")
+        return found
+    return need
+
+
+def _compared(run: Mapping, source: EvidenceSource, need, checks: dict, membership_id: str, answer_key_ref: str):
+    """A full run's two arms, each run from its own check, every operation graded
+    once against `answer_key_ref`, planned from a governed membership, under the
+    profile's ready evaluation policy. Shared by a release's full run and an
+    engineering patch's."""
+    profile = run["profile"]
+    policy = Policy.from_document((source.profile_document(profile["name"], profile["version"]) or {})
+                                  .get("evaluation"))
+    if policy.readiness_errors() or run["policy"] != {"version": policy.version, "digest": policy.digest}:
+        raise _Undecided("the run wasn't graded under the profile's ready evaluation policy")
+    cases, stale = governed_plan(need, source, membership_id, profile["name"])
+    arms, effects = {}, []
+    for name, check in (("baseline", checks["reference"]), ("candidate", checks["candidate"])):
+        arm = need(run[f"{name}_id"], name)
+        gradings = bound_arm(source, need, arm, name, check, policy)
+        if {g["answer_key_ref"] for g in gradings} != {answer_key_ref}:
+            raise _Undecided(f"the {name} arm isn't graded against one answer key, the run's")
+        arms[name] = (arm, arm_results(arm, gradings))
+        effects += arm["source_effects"]
+    unsettled = len(source.unsettled_under(effects)) + len(source.unsettled_effects(run["workflow_id"]))
+    return policy, cases, stale, arms, unsettled
+
+
 def _release(run: Mapping, source: EvidenceSource):
     """Resolve a release's full run: the candidate's head against the release
     reference, both from the run's own checks (no patches), graded against the
     head's answer key, planned from the head's governed membership. The reference
     is the candidate's main and the membership is the head's, both derived from
     the candidate; the run only names the head it ran, which must be the head."""
-    def need(record_id, kind):
-        found = source.record(record_id, kind) if isinstance(record_id, str) else None
-        if found is None:
-            raise _Undecided(f"{kind} evidence {record_id} is missing")
-        return found
+    need = _needer(source)
     rc = source.release_candidate(run["release"]["profile"], run["release"]["period"])
     if rc is None or run["head"] != {k: rc.head[k] for k in ("commit", "ref")}:
         raise _Undecided("the run is not of the candidate's head")
-    profile = run["profile"]
-    policy = Policy.from_document((source.profile_document(profile["name"], profile["version"]) or {})
-                                  .get("evaluation"))
-    if policy.readiness_errors() or run["policy"] != {"version": policy.version, "digest": policy.digest}:
-        raise _Undecided("the run wasn't graded under the profile's ready evaluation policy")
     reference, head = need(run["reference_check_id"], "check"), need(run["candidate_check_id"], "check")
     if (reference["patch_digests"] or head["patch_digests"] or not reference["passed"] or not head["passed"]
             or reference["candidate_ref"] != rc.main["ref"]
             or head["candidate_ref"] != rc.head["ref"]):
         raise _Undecided("the run's checks aren't passing checks of the candidate's main and head")
-    cases, stale = governed_plan(need, source, rc.head["membership"], profile["name"])
-    arms, effects = {}, []
-    for name, check in (("baseline", reference), ("candidate", head)):
-        arm = need(run[f"{name}_id"], name)
-        gradings = [need(g, "grading") for g in arm["grading_ids"]]
-        ops = {a["operation_id"] for a in arm["attempts"]}
-        submitted = source.submissions(ops)
-        if (arm["reference"]["check_id"] != check["id"] or set(submitted) != ops
-                or sorted(submitted.values()) != arm["source_effects"]
-                or sorted(g["operation_id"] for g in gradings) != sorted(ops)
-                or {g["answer_key_ref"] for g in gradings} != {run["head"]["ref"]}):
-            raise _Undecided(f"the {name} arm isn't the run's, each operation graded once against "
-                             "the head's answer key")
-        arms[name] = (arm, arm_results(arm, gradings))
-        effects += arm["source_effects"]
-    unsettled = len(source.unsettled_under(effects)) + len(source.unsettled_effects(run["workflow_id"]))
+    policy, cases, stale, arms, unsettled = _compared(
+        run, source, need, {"reference": reference, "candidate": head}, rc.head["membership"], rc.head["ref"])
     return policy, cases, stale, arms, unsettled, need, rc
 
 
-def release_gate(run: Mapping, source: EvidenceSource) -> GateResult:
-    """The full run passes only when no required criterion regresses or is
-    undecided on any non-stale golden case and nothing behind it is unsettled."""
-    try:
-        policy, cases, stale, arms, unsettled, _, _ = _release(run, source)
-    except (_Undecided, ValueError, KeyError, TypeError) as exc:
-        return GateResult(Decision.UNDECIDED, (str(exc) if isinstance(exc, _Undecided)
-                                               else f"the run is inconsistent: {type(exc).__name__}",))
-    failed, undecided = [], [f"{unsettled} effect(s) behind the run are started or unknown"] * bool(unsettled)
+def _verdict(policy, cases, arms, unsettled: int, failed=(), undecided=()) -> GateResult:
+    """A full run passes only when no required criterion regresses or is undecided
+    on any non-stale golden case and nothing behind it is unsettled."""
+    failed = list(failed)
+    undecided = list(undecided) + [f"{unsettled} effect(s) behind the run are started or unknown"] * bool(unsettled)
     for c in policy.required:
         if len(cases) < c["min_cases"]:
             undecided.append(f"criterion {c['id']}: fewer than {c['min_cases']} non-stale cases")
@@ -730,6 +800,89 @@ def release_gate(run: Mapping, source: EvidenceSource) -> GateResult:
     if failed:
         return GateResult(Decision.FAIL, tuple(failed + undecided))
     return GateResult(Decision.UNDECIDED, tuple(undecided)) if undecided else GateResult(Decision.PASS)
+
+
+def _unusable(exc) -> GateResult:
+    return GateResult(Decision.UNDECIDED, (str(exc) if isinstance(exc, _Undecided)
+                                           else f"the run is inconsistent: {type(exc).__name__}",))
+
+
+def release_gate(run: Mapping, source: EvidenceSource) -> GateResult:
+    """The full run passes only when no required criterion regresses or is
+    undecided on any non-stale golden case and nothing behind it is unsettled."""
+    try:
+        policy, cases, _, arms, unsettled, _, _ = _release(run, source)
+    except (_Undecided, ValueError, KeyError, TypeError) as exc:
+        return _unusable(exc)
+    return _verdict(policy, cases, arms, unsettled)
+
+
+# -- engineering patches: the full run, and the outcomes it moves -----------------------
+
+
+def engineering_gate(subject: Mapping, source: EvidenceSource) -> GateResult:
+    """An engineering patch's full run: its patches checked on exactly the base it
+    ships on (the release reference, with whatever stacks below it), against that
+    base, over every non-stale case of the base's governed membership with the
+    policy's repeats, both arms graded against the base's answer key. The check
+    and every invariant pass, nothing required regresses or is undecided, nothing
+    behind it is unsettled, and it hasn't expired. The register derives the
+    outcomes it moves from these same records and needs the lead on each one."""
+    patch, run, base = subject["patch"], subject["run"], subject["base"]
+    need = _needer(source)
+    try:
+        if run["patch_id"] != patch["id"] or run["base"] != {"ref": base["ref"]}:
+            raise _Undecided("the run isn't of this patch on the base it ships on")
+        reference, candidate = need(run["reference_check_id"], "check"), need(run["candidate_check_id"], "check")
+        invariants = set((source.profile_document(**run["profile"]) or {}).get("invariants", ()))
+        if (reference["patch_digests"] or not reference["passed"] or reference["candidate_ref"] != base["ref"]
+                or candidate["base_ref"] != base["ref"]
+                or sorted(candidate["patch_digests"]) != sorted(p["digest"] for p in ruling_patches(patch["patches"]))):
+            raise _Undecided("the run's checks aren't of the base, and of exactly this patch on it")
+        failed = [] if candidate["passed"] and set(candidate["invariants"]) == invariants and all(
+            r.get("passed") for r in candidate["invariants"].values()) else ["a check or invariant failed"]
+        policy, cases, _, arms, unsettled = _compared(
+            run, source, need, {"reference": reference, "candidate": candidate}, base["membership"], base["ref"])
+        expired = source.now() - datetime.fromisoformat(run["created_at"]) > timedelta(
+            days=policy.max_evidence_age_days)
+    except (_Undecided, ValueError, KeyError, TypeError) as exc:
+        return _unusable(exc)
+    return _verdict(policy, cases, arms, unsettled, failed, ["the evidence has expired"] * expired)
+
+
+def moved_outcomes(cases, baseline: Mapping, base_gradings: list[dict], candidate: Mapping,
+                   cand_gradings: list[dict]) -> dict[str, dict]:
+    """Every case whose outcome the candidate moved, among `cases` (the governed
+    plan and every case either arm attempted; never an arm's own list): for any
+    graded field, the share of counted attempts giving each value differs between
+    the arms (exactly: 4 of 5 and 1 of 5 are a move even if both arms saw both
+    values; 3 of 3 and 1 of 1 are not), or one arm has nothing to show (it can't
+    be shown unmoved). Both arms are graded against one answer key, so a pass
+    turning into a fail moves a value, and so does one wrong answer turning into
+    another. The arms are bound to their receipts by `bound_arm` first.
+    case -> {field: {baseline: {value: attempts}, candidate: {value: attempts}}}."""
+    def counts(arm, gradings):
+        ok = {(a["operation_id"], a["case_id"], a["repeat"]) for a in arm["attempts"] if a["status"] == "succeeded"}
+        out = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
+        for g in gradings:
+            for r in g["results"]:
+                if (g["operation_id"], r["case_id"], r["repeat"]) in ok and r["actual_value"] is not None:
+                    out[r["case_id"]][r["field"]][r["actual_value"]] += 1
+        return out
+
+    def shares(values):
+        total = sum(values.values())
+        return {v: Fraction(n, total) for v, n in values.items()}
+    base, cand = counts(baseline, base_gradings), counts(candidate, cand_gradings)
+    fields = sorted({r["field"] for g in base_gradings + cand_gradings for r in g["results"]})
+    attempted = {a["case_id"] for arm in (baseline, candidate) for a in arm["attempts"]}
+    moved = {}
+    for case in sorted(set(cases) | attempted):
+        diff = {f: {"baseline": dict(sorted(base[case][f].items())), "candidate": dict(sorted(cand[case][f].items()))}
+                for f in fields if not base[case][f] or not cand[case][f] or shares(base[case][f]) != shares(cand[case][f])}
+        if diff:
+            moved[case] = diff
+    return moved
 
 
 def _counts(classes: dict, crit: str) -> dict:

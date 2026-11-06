@@ -48,7 +48,7 @@ MOVE_DEADLINE = timedelta(seconds=60)  # after this the sweep marks a started mo
 LOCK = "eitl-move.lock"  # the repository's move lock, in the repository's own directory
 
 __all__ = ["MAIN", "branch", "pull", "GitShipping", "GitRef", "move", "settle", "pr_message",
-           "record_release_run"]
+           "record_release_run", "record_engineering_run"]
 
 
 class GitShipping:
@@ -95,6 +95,23 @@ class GitShipping:
                         "strata": {d: view[d] for d in dimensions if d in view}})
                     changed["config/eitl/golden.toml"] = self.repo.blob(golden.render(membership).encode())
             message = f"{ruling.id}: {ruling.content['statement']}\n\nSubject: {ruling.subject_id}\n"
+        elif item["kind"] == "engineering_patch":  # exactly the tree its full run ran
+            patch = register.engineering_patch(item["id"])
+            check = register.record(register.record(patch["run_id"], "engineering_run")["candidate_check_id"], "check")
+            with closing(self._plugin()) as plugin:
+                tree = plugin.export_tree(check["candidate_ref"], self.repo)
+            changed = {path: sha for path, sha in self.repo.files(tree).items() if files.get(path) != sha}
+            message = (f"{item['id']}: {register.item_title(item['id'])}\n\nOpened by: {patch['opened_by']}\n"
+                       f"Full run: {patch['run_id']}\n")
+        elif item["kind"] == "answer_key_correction":  # the signed revision, written on this parent
+            correction = register.answer_key_correction(item["id"])
+            manifest = register.record(correction["manifest_id"], "revision_manifest")
+            with closing(self._plugin()) as plugin:
+                made = plugin.materialise_revision(manifest, correction["expected"], answer_key_ref=parent["ref"],
+                                                   signatures=register.revision_signatures(manifest["id"]))
+                tree = plugin.export_tree(made["answer_key_ref"], self.repo)
+            changed = {path: sha for path, sha in self.repo.files(tree).items() if files.get(path) != sha}
+            message = f"{item['id']}: {register.item_title(item['id'])}\n\nRevision: {made['rev_id']}\n"
         else:
             change = register.record(item["id"], "golden_change")
             after = register.record(register.find_record("golden", "digest", change["to"]), "golden")
@@ -103,20 +120,30 @@ class GitShipping:
         return self.repo.commit(self.repo.tree(files | changed), parent["commit"], message)
 
     def revert(self, register, profile: str, ruling_id: str, main: dict) -> str:
-        """A commit on main that undoes the ruling's commit, path by path."""
+        """A commit on main that undoes exactly what the item's commit changed and
+        nothing since: each file it changed is merged three ways (RevertConflict if
+        a later change touched the same lines). A correction's commit is undone by
+        the plugin restoring that one case's answer, whatever else the key holds now."""
         commit = register.commit_of(ruling_id)
-        before = self.repo.files(self.repo.parent(commit))
-        mine = self.repo.files(commit)
+        parent = self.repo.parent(commit)
+        if correction := register.record(ruling_id, "answer_key_correction"):
+            manifest = register.record(register.answer_key_correction(ruling_id)["manifest_id"], "revision_manifest")
+            with closing(self._plugin()) as plugin:
+                restored = plugin.restore_revision(manifest, answer_key_ref=main["ref"],
+                                                   from_ref=plugin.import_tree(self.repo, parent))
+                tree = plugin.export_tree(restored["answer_key_ref"], self.repo)
+            return self.repo.commit(tree, main["commit"], f"Revert {ruling_id}: {register.item_title(correction['id'])}\n")
+        before, mine = self.repo.files(parent), self.repo.files(commit)
         files = self.repo.files(main["commit"])
         for path in set(before) | set(mine):
             if before.get(path) != mine.get(path):
-                if path in before:
-                    files[path] = before[path]
-                else:
+                undone = self.repo.undo(path, before.get(path), mine.get(path), files.get(path))
+                if undone is None:
                     files.pop(path, None)
-        ruling = register.get(ruling_id)
+                else:
+                    files[path] = undone
         return self.repo.commit(self.repo.tree(files), main["commit"],
-                                f"Revert {ruling.id}: {ruling.content['statement']}\n")
+                                f"Revert {ruling_id}: {register.item_title(ruling_id)}\n")
 
     def pr(self, register, profile: str, rc) -> str:
         """The PR: a commit on the head, same tree, whose message is the PR's body."""
@@ -215,9 +242,15 @@ def pr_message(register, rc) -> str:
         return f"{rc.branch}: closed, nothing left to merge on {rc.main['commit']}\n"
     lines = [f"{rc.branch}: {len(rc.items)} commit(s) on {rc.main['commit']}", ""]
     for item in rc.items:
+        if item["kind"] == "engineering_patch":
+            patch = register.engineering_patch(item["id"])
+            moved = register.engineering_moves(item["subject_id"])
+            lines += [f"- {item['id']}: {register.item_title(item['id'])}", f"  opened by: {patch['opened_by']}",
+                      f"  full run {item['subject_id']}: {len(moved)} moved case(s), each signed off by the "
+                      "expert lead", ""]
+            continue
         if item["kind"] != "ruling":
-            change = register.record(item["id"], "golden_change")
-            lines += [f"- {item['id']}: golden {change['op']} {change['case_id']}", ""]
+            lines += [f"- {item['id']}: {register.item_title(item['id'])}", ""]
             continue
         ruling = register.get(item["id"])
         approvals = ", ".join(f"{s.capacity} {s.signer}" for s in ruling.signatures
@@ -250,4 +283,23 @@ def record_release_run(register, *, profile: dict, period: str, workflow_id: str
     })
     register.record_evidence([run], request_id=f"release-run/{run['id']}")
     register.record_evidence([value_report(run, register)], request_id=f"value-report/{run['id']}")
+    return run["id"]
+
+
+def record_engineering_run(register, *, patch_id: str, workflow_id: str, base: dict, checks: dict,
+                           baseline_id: str, candidate_id: str, created_at: str) -> str:
+    """An engineering patch's full run: the reference check (the base, no patches)
+    and the candidate check (the patch on that base), and the arms run from them.
+    Whoever checks it derives the membership, the moved outcomes and whether the
+    base is the one it ships on."""
+    patch = register.record(patch_id, "engineering_patch")
+    profile = {"name": patch["profile"], "version": patch["profile_version"]}
+    p = Policy.from_document(register.profile_document(**profile)["evaluation"])
+    run = record("engineering_run", {
+        "patch_id": patch_id, "profile": profile, "workflow_id": workflow_id, "base": {"ref": base["ref"]},
+        "reference_check_id": checks["reference"], "candidate_check_id": checks["candidate"],
+        "baseline_id": baseline_id, "candidate_id": candidate_id,
+        "policy": {"version": p.version, "digest": p.digest}, "created_at": created_at,
+    })
+    register.record_evidence([run], request_id=f"engineering-run/{run['id']}")
     return run["id"]
