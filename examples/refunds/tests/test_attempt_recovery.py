@@ -4,8 +4,8 @@ execution configuration every request is built from.
 The plugin records an attempt's full run request before dispatching it. When
 the answer is lost, the receipt is read back with exactly that request: the
 dispatcher stores the original result; later, it is a late result appended to
-an attempt that is already unknown and never counts. run() is called only for
-a completed receipt, so recovery never launches anything. An unknown attempt
+an attempt that is already unknown and never counts. Recovery uses an explicit
+receipt-only method, so it cannot dispatch even if a completed receipt disappears. An unknown attempt
 whose claim is the recorded request, made with no egress, is contained
 Containment means it never counts, but stops blocking successors.
 
@@ -61,11 +61,11 @@ class Lab:
     def __init__(self, root: Path):
         self.dir = root
         self.receipts = root / "receipts"
-        subprocess.run([sys.executable, "-I", str(FAKE), "k8s", "setup", f"--receipts={self.receipts}"],
+        subprocess.run([sys.executable, "-I", "-B", str(FAKE), "k8s", "setup", f"--receipts={self.receipts}"],
                        check=True)
 
     def executor(self) -> BlacksandExecutor:
-        return BlacksandExecutor([sys.executable, "-I", str(FAKE)], self.receipts, IMAGE)
+        return BlacksandExecutor([sys.executable, "-I", "-B", str(FAKE)], self.receipts, IMAGE)
 
     def control(self, **values):
         (self.dir / "control.json").write_text(json.dumps(values))
@@ -140,7 +140,8 @@ def test_a_lost_answer_is_read_back_from_its_receipt_with_the_recorded_request(l
     assert lab.launches() == 2  # the check and the attempt, each once
     # One dispatch, one replay of the same receipt with the same request: nothing relaunched.
     dispatched, replayed = [r for r in lab.runs() if f"--key={run_key(op)}" in r]
-    assert dispatched == replayed
+    assert "--replay-only" in replayed and "--replay-only" not in dispatched
+    assert dispatched == [a for a in replayed if a != "--replay-only"]
     # The request was recorded before dispatch, exactly what ran.
     recorded = plugin._recorded_request(op, "case_001", 0)
     record = plugin._record(attempt["run_record_id"], "run_record")
@@ -400,8 +401,8 @@ def test_check_and_attempt_commands_use_the_configured_interpreter(make_plugin, 
     plugin.run_pending()
     assert only_attempt(plugin, op)["status"] == "succeeded"
     check, attempt = executor.requests
-    assert check.command == (str(python), "-I", "inputs/refunds/check_main.py")
-    assert attempt.command == (str(python), "-I", "inputs/refunds/attempt.py")
+    assert check.command == (str(python), "-I", "-B", "inputs/refunds/check_main.py")
+    assert attempt.command == (str(python), "-I", "-B", "inputs/refunds/attempt.py")
 
 
 @pytest.mark.parametrize("change", [
@@ -438,7 +439,7 @@ def test_the_configured_image_and_allowlist_reach_every_request(lab, make_plugin
 
 
 def test_the_blacksand_runtime_is_a_pinned_python_with_the_substrates_tools(lab, make_plugin):
-    executor = BlacksandExecutor([sys.executable, "-I", str(FAKE)], lab.receipts)
+    executor = BlacksandExecutor([sys.executable, "-I", "-B", str(FAKE)], lab.receipts)
     assert executor.describe()["runtime"] == RUNTIME_IMAGE
     plugin = make_plugin(executor=executor, execution=ExecutionConfig(interpreter=(sys.executable,)))
     submit(plugin)
@@ -794,9 +795,10 @@ def test_a_stalled_read_is_cancelled_and_killed_within_its_budget(lab, tmp_path)
     status and a replay each end within their whole budget, as no answer."""
     stalled = tmp_path / "stalled_cli.py"
     stalled.write_text(STALLED_CLI)
-    executor = BlacksandExecutor([sys.executable, "-I", str(stalled)], lab.receipts, IMAGE)
+    executor = BlacksandExecutor([sys.executable, "-I", "-B", str(stalled)], lab.receipts, IMAGE)
     for read in (lambda: executor.status(KEY_R2, budget_s=1.0),
-                 lambda: executor.run(request_r2(), budget_s=1.0)):
+                 lambda: executor.run(request_r2(), budget_s=1.0),
+                 lambda: executor.read_receipt(request_r2(), budget_s=1.0)):
         began = time.monotonic()
         with pytest.raises(ExecutionError):
             read()
@@ -833,7 +835,7 @@ def test_a_sweeps_receipt_work_ends_within_its_budget(lab, make_plugin):
     plugin.run_pending()
     stalled = lab.dir / "stalled_cli.py"
     stalled.write_text(STALLED_CLI)
-    plugin._executor._blacksand = [sys.executable, "-I", str(stalled)]
+    plugin._executor._blacksand = [sys.executable, "-I", "-B", str(stalled)]
     began = time.monotonic()
     plugin.recover_attempts(op, limit=8, budget_s=1.5)
     assert time.monotonic() - began < 2.0
@@ -843,7 +845,7 @@ KEY_R2 = "op_r2/case_001/0"
 
 
 def request_r2():
-    return RunRequest(run_key=KEY_R2, command=(sys.executable, "-I", "x.py"), inputs={})
+    return RunRequest(run_key=KEY_R2, command=(sys.executable, "-I", "-B", "x.py"), inputs={})
 
 
 def test_an_overdue_retry_is_never_starved_by_arrivals(make_plugin):

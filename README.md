@@ -318,15 +318,16 @@ merge, drop and review stay register commands.
 command` call, keyed by the attempt's run key, and trusts a run's record only when it
 matches the immutable claim, the request and itself, and the run is provably quiescent
 (cleanup verified, nothing left). The plugin records each attempt's full run request
-before dispatching it. A lost answer is read back with exactly that request: `status`
-must say `completed` first, so recovery never calls `run()` for an unclaimed or
-unreadable key and never launches anything. Read back by the dispatcher while its claim's
+before dispatching it. A lost answer is read back with exactly that request through
+`read_receipt`, which sends `k8s run --replay-only`. Ordinary `run` remains dispatch;
+a budget or a completed status cannot make it a safe read. Receipt-only reads never
+claim or launch, even if a receipt disappears, and never fall back against an older CLI. Read back by the dispatcher while its claim's
 lease is unexpired, it is the attempt's receipt. The lease is the request's timeout plus
 the executor's runner allowance; once it passes, the attempt reads as unknown to everyone,
 so a result after that, delivered or read back, is a late result appended to the unknown
 attempt (as is anything `recover_attempts` reads back later). A late result never counts
 and never changes pinned evidence. The reconcile sweep commits its own bookkeeping first,
-then reads back a bounded number of lost attempts' receipts per sweep (short deadlines,
+then reads back a bounded number of lost checks and attempts per sweep (short deadlines,
 backing off, most overdue first, all of it within the sweep's time budget); admission and
 worker start read none. The plugin's store is checked against its expected schema on every
 open, and its attempt history can't be replaced row by row.
@@ -339,8 +340,24 @@ its runner finished. After it, the attempt is unknown, and its receipt is read b
 late result that never counts. (The dispatcher itself reads its receipt back at once when
 only its answer was lost.)
 
+**Keyed checks retain their original execution.** Before dispatch, one durable owner
+stores the caller digest, base/patch/candidate metadata, execution binding and full
+request with blob references under `check/<original key>`. Retries only read; nobody
+takes over dispatch, even after a crash before the runner was called. Final check
+record and receipt reference commit together. Invalid patches commit a negative
+result without a sandbox. Recovery parses the original bytes and configuration;
+missing or malformed outputs never pass. A quiescent execution failure is a failed
+check, while missing, incomplete or mismatched receipts stay unknown. Checks share
+the attempt sweep's limit of 8, 30-second budget, due-time ordering and backoff.
+A late check resolves its original platform effect, including after its workflow
+closed without submitting attempts. It never restarts that workflow or changes
+pinned evidence. Check activities have finite 40-minute execution and 45-minute
+overall limits, covering the runner's maximum and receipt reads; other effect
+limits and all activity identities remain unchanged. Attempt containment stays
+attempt-specific.
+
 **Plugin stores aren't migrated.** The refunds plugin's store records its schema version
-(SQLite's `user_version`). A store made by an earlier version, or one this version doesn't
+(SQLite's `user_version`, currently 3). A store made by an earlier version, or one this version doesn't
 know, refuses to open (`outdated_store`: "this store was made by an earlier version and
 isn't migrated; recreate it"); a store of this version whose schema was altered refuses
 as `corrupt_store`. Nothing is deployed yet, and the register refuses older schemas the
@@ -371,8 +388,8 @@ steps need); `BlacksandExecutor` uses it when a request names no image.
   cluster, and a record names only the node, not the cluster. Keep each receipts root
   bound to one cluster: never point a root at another kubeconfig or context.
 - **Receipts are never deleted.** They grow by one directory per attempt plus its
-  captured files. Recovery depends on them: a deleted completed receipt would make its
-  key look unclaimed, and a read-back could then run it again.
+  captured files. Recovery depends on them: a deleted completed receipt loses its
+  result and remains unknown; receipt-only reads cannot launch it again.
 - **A root without `READY` is ambiguity, not absence.** An unmounted or unprovisioned
   root can't show a key unclaimed, so `launched()` answers yes and the attempt is
   `unknown`.

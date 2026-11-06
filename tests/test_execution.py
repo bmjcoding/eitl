@@ -9,7 +9,7 @@ import pytest
 from eitl.canonical import digest_bytes
 from eitl.execution import ExecutionError, LocalExecutor, RunRequest
 
-PY = (sys.executable, "-I", "-c")
+PY = (sys.executable, "-I", "-B", "-c")
 
 
 def request(code, key="run-1", **kwargs):

@@ -121,14 +121,14 @@ class Executor(Protocol):
         ...
 
 
-# An executor whose substrate keeps a durable receipt per run key (Blacksand's)
-# also offers status(run_key, *, timeout_s), substrate_request_digest(request),
-# request_egress(request) and run(request, *, deadline_s) (a short deadline for a
-# read-back), and says its runner_allowance_s: a caller holding the request it recorded before
-# dispatch can then read a completed run back with run(recorded), and can tell
-# whether a claim with no result was that request's, made with no way out.
-# LocalExecutor offers none of them: it keeps no receipt (a new process would
-# run the key again) and has no network policy, so its unknowns stay unknown.
+class ReceiptExecutor(Executor, Protocol):
+    """Optional receipt capability. Reading must never claim or dispatch, even
+    when the root, claim or result is missing. A budget on run is not this promise.
+    `binding` is the executor description retained before the original dispatch.
+    LocalExecutor has no such capability: its lost answers stay unknown."""
+
+    def read_receipt(self, request: RunRequest, *, budget_s: float,
+                     binding: dict | None = None) -> tuple[RunRecord, dict[str, bytes]]: ...
 
 
 class LocalExecutor:
@@ -199,7 +199,7 @@ class LocalExecutor:
         (workspace / "tmp").mkdir()
         # A scrubbed environment: no credentials or tokens from the caller leak in.
         env = {"PATH": os.defpath, "HOME": str(workspace), "TMPDIR": str(workspace / "tmp"),
-               "LC_ALL": "C.UTF-8"}
+               "LC_ALL": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
         started = utc_now()
         self._used_keys.add(request.run_key)  # execution starts now
         try:

@@ -65,8 +65,8 @@ ATTEMPT_TIMEOUT_S = 60
 # After that a claim without a receipt is unknown to everyone, and its owner can
 # no longer store a result as the receipt: a result then is a late one.
 DEFAULT_RUNNER_ALLOWANCE_S = 60
-# Reading a lost result back (a status, then the replay of a completed key, which
-# launches nothing) takes at most this long, cancellation included; within a
+# Reading a lost result back (status, then an explicit receipt-only read)
+# takes at most this long, cancellation included; within a
 # sweep, at most what is left of the sweep's own budget.
 READBACK_BUDGET_S = 60.0
 MIN_READ_S = 0.5  # less than this left: don't start a read
@@ -140,7 +140,22 @@ _SCHEMA = (
          BEGIN SELECT RAISE(ABORT, 'operations rows are never replaced'); END""",
     # The same for checks submitted with an idempotency key.
     """CREATE TABLE check_receipts (
-         idempotency_key TEXT PRIMARY KEY, request_digest TEXT NOT NULL, record_id TEXT)""",
+         idempotency_key TEXT PRIMARY KEY, request_digest TEXT NOT NULL,
+         context TEXT NOT NULL, run_request TEXT, owner TEXT NOT NULL, lease_until TEXT NOT NULL,
+         status TEXT NOT NULL CHECK (status IN ('started', 'unknown', 'complete')), record_id TEXT,
+         polls INTEGER NOT NULL DEFAULT 0, next_at TEXT NOT NULL,
+         CHECK ((status = 'complete') = (record_id IS NOT NULL))) WITHOUT ROWID""",
+    """CREATE TRIGGER check_context_is_immutable
+         BEFORE UPDATE OF idempotency_key, request_digest, context, run_request, owner, lease_until
+         ON check_receipts BEGIN SELECT RAISE(ABORT, 'check context is immutable'); END""",
+    """CREATE TRIGGER completed_checks_stay_complete BEFORE UPDATE ON check_receipts
+         WHEN OLD.record_id IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'completed checks never change'); END""",
+    """CREATE TRIGGER check_receipts_are_never_deleted BEFORE DELETE ON check_receipts
+         BEGIN SELECT RAISE(ABORT, 'check claims are permanent'); END""",
+    """CREATE TRIGGER check_receipts_are_never_replaced BEFORE INSERT ON check_receipts
+         WHEN EXISTS (SELECT 1 FROM check_receipts WHERE idempotency_key = NEW.idempotency_key)
+         BEGIN SELECT RAISE(ABORT, 'check claims are never replaced'); END""",
     """CREATE TABLE grants (
          token_hash TEXT PRIMARY KEY, person TEXT NOT NULL, case_id TEXT NOT NULL,
          expires_at TEXT NOT NULL)""",
@@ -157,7 +172,7 @@ _SCHEMA = (
 # The store's schema version, kept in SQLite's user_version. A store with any
 # other version (an earlier one, which never set it, or one this code doesn't
 # know) is refused: stores aren't migrated, they're recreated (README).
-STORE_VERSION = 2
+STORE_VERSION = 3
 
 
 def _open_store(path) -> sqlite3.Connection:
@@ -369,34 +384,58 @@ class RefundsPlugin:
     # -- check ---------------------------------------------------------------
 
     def check(self, patches: list[dict], *, base_ref: str, idempotency_key: str | None = None) -> dict:
-        """With an idempotency key, the check runs once: the same key and request
-        return the recorded check, a changed request is refused, and a check
-        that started but has no receipt is unknown, never run again."""
+        """One durable owner under check/<original key>. A retry can only read;
+        even a missing executor claim never authorizes another dispatch."""
         if idempotency_key is None:
             return self._check(patches, base_ref, new_id("check"))
-        _require_key(idempotency_key)
+        key = idempotency_key
+        _require_key(key)
         try:
             request_digest = digest({"patches": patches, "base_ref": base_ref})
         except TypeError:
             raise PluginRefused("request", "patches are plain JSON") from None
         with self._tx():
-            row = self._db.execute("SELECT request_digest, record_id FROM check_receipts "
-                                   "WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
+            row = self._db.execute("SELECT request_digest FROM check_receipts WHERE idempotency_key = ?",
+                                   (key,)).fetchone()
             if row is None:
-                self._db.execute("INSERT INTO check_receipts VALUES (?, ?, NULL)",
-                                 (idempotency_key, request_digest))
-        if row and row[0] != request_digest:
-            raise PluginRefused("idempotency_key_reused", "this key was used for a different request")
-        if row and row[1] is None:
-            raise PluginRefused("unknown_result", "this check started and its result was not recorded")
+                context, run = self._prepare_check(patches, base_ref, f"check/{key}")
+                lease = self._lease_until(run.timeout_s if run else ATTEMPT_TIMEOUT_S)
+                self._db.execute(
+                    "INSERT INTO check_receipts (idempotency_key, request_digest, context, run_request, "
+                    "owner, lease_until, status, next_at) VALUES (?, ?, ?, ?, ?, ?, 'started', ?)",
+                    (key, request_digest, canonical_json(context).decode(),
+                     canonical_json(self._request_body(run)).decode() if run else None,
+                     self._owner, lease, timestamp(self._clock())))
+                if run is None:  # invalid patches: negative record and reference in this transaction
+                    return self._finish_check(key, context, None)
         if row:
-            return self._record(row[1], "check")
-        record = self._check(patches, base_ref, f"check/{idempotency_key}")
-        self._db.execute("UPDATE check_receipts SET record_id = ? WHERE idempotency_key = ?",
-                         (record["id"], idempotency_key))
-        return record
+            return self.read_check(idempotency_key=key, request_digest=request_digest)
+        # No write transaction crosses runner I/O. The owner is never transferred,
+        # including if it dies here before dispatch: absence remains unknown.
+        try:
+            result = self._dispatch_check(key, run)
+        except Exception:  # noqa: BLE001 - transport ambiguity is never a definite refusal
+            self._db.execute("UPDATE check_receipts SET status = 'unknown' WHERE idempotency_key = ? "
+                             "AND record_id IS NULL", (key,))
+            return self.read_check(idempotency_key=key, request_digest=request_digest)
+        return self._commit_check(key, result)
 
-    def _check(self, patches, base_ref, run_key) -> dict:
+    def _check(self, patches, base_ref, run_key):
+        # Unkeyed development checks retain their original one-shot semantics.
+        with self._tx():
+            context, run = self._prepare_check(patches, base_ref, run_key)
+        result = self._executor.run(run) if run else None
+        with self._tx():
+            return self._finish_check(None, context, result)
+
+    def _dispatch_check(self, key, run):
+        row = self._db.execute("SELECT owner, lease_until, status FROM check_receipts "
+                               "WHERE idempotency_key = ?", (key,)).fetchone()
+        if not row or row[0] != self._owner or row[2] != 'started' or row[1] <= timestamp(self._clock()):
+            raise PluginRefused("unknown_result", "the original dispatch claim is no longer live")
+        return self._executor.run(run)
+
+    def _prepare_check(self, patches, base_ref, run_key):
         base = self._tree(base_ref)
         errors, files, patch_digests, kinds = [], {}, [], set()
         for patch in patches if isinstance(patches, list) else [None]:
@@ -408,26 +447,60 @@ class RefundsPlugin:
             kinds.add(patch["kind"])
             patch_digests.append(digest({k: patch[k] for k in ("path", "base_digest", "content")}))
         body = {
-            "base_ref": base_ref,
-            "patch_digests": patch_digests,
-            "applies": not errors,
-            "errors": errors,
-            "footprint": {"files": sorted(files), "kinds": sorted(kinds)},
-            "valid_tiers": ["full"],
+            "base_ref": base_ref, "patch_digests": patch_digests,
+            "applies": not errors, "errors": errors,
+            "footprint": {"files": sorted(files), "kinds": sorted(kinds)}, "valid_tiers": ["full"],
         }
         if errors:
-            body |= {"candidate_ref": None, "fast_tests": {}, "invariants": {}, "passed": False}
-            return self._put_record("check", body)
-        candidate = {p: self._blob(d) for p, d in base.items()} | files
-        candidate_ref = self._put_tree(candidate)
-        fast, results = self._run_check(candidate_ref, run_key)
-        passed = all(fast.values()) and set(results) == set(self._invariants) and all(
-            r["passed"] for r in results.values())
-        body |= {"candidate_ref": candidate_ref, "fast_tests": fast, "invariants": results,
-                 **self._execution(candidate_ref), "passed": passed}
-        record = self._put_record("check", body)
-        log.info("check %s passed=%s", record["id"], passed)
+            return body | {"candidate_ref": None}, None
+        candidate_ref = self._put_tree({p: self._blob(d) for p, d in base.items()} | files)
+        body |= {"candidate_ref": candidate_ref, **self._execution(candidate_ref)}
+        # Store the invariant names from the original profile too. Today's profile
+        # is irrelevant to parsing an old receipt.
+        return {"body": body, "invariants": list(self._invariants)}, self._check_request(candidate_ref, run_key)
+
+    def _finish_check(self, key, context, result):
+        body = context["body"] if "body" in context else context
+        fast, invariants = self._parse_check(result) if result else ({}, {})
+        passed = bool(result) and bool(fast) and all(fast.values()) and (
+            set(invariants) == set(context.get("invariants", []))) and all(
+                r["passed"] for r in invariants.values())
+        record = self._put_record("check", body | {
+            "fast_tests": fast, "invariants": invariants, "passed": passed})
+        if key is not None:
+            self._db.execute("UPDATE check_receipts SET status = 'complete', record_id = ? "
+                             "WHERE idempotency_key = ? AND record_id IS NULL", (record["id"], key))
         return record
+
+    def _commit_check(self, key, result):
+        with self._tx():
+            context, record_id = self._db.execute(
+                "SELECT context, record_id FROM check_receipts WHERE idempotency_key = ?", (key,)).fetchone()
+            if record_id:
+                return self._record(record_id, "check")
+            return self._finish_check(key, json.loads(context), result)
+
+    def read_check(self, *, idempotency_key: str, request_digest: str,
+                   budget_s: float = READBACK_BUDGET_S) -> dict:
+        """Read only, even if our claim/store or the receiver receipt is missing.
+        A zero budget reads only our committed result, without executor I/O."""
+        row = self._db.execute("SELECT request_digest, run_request, record_id FROM check_receipts "
+                               "WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
+        if row and row[0] != request_digest:
+            raise PluginRefused("idempotency_key_reused", "this key was used for a different request")
+        if row and row[2]:
+            return self._record(row[2], "check")
+        if row and row[1] and budget_s >= MIN_READ_S:
+            try:
+                body = json.loads(row[1])
+            except (ValueError, TypeError):
+                body = None
+            run = self._request_from_body(body, f"check/{idempotency_key}")
+            _, result = self._read_back(run, time.monotonic() + budget_s,
+                                        binding=body.get("executor") if isinstance(body, dict) else None)
+            if result:
+                return self._commit_check(idempotency_key, result)
+        raise PluginRefused("unknown_result", "this check has no matching completed receipt")
 
     def _execution(self, ref: str) -> dict:
         """Everything that decides behaviour: the tree, the runtime, the execution
@@ -441,7 +514,7 @@ class RefundsPlugin:
         """A run of one of the tree's scripts, as the bound execution configuration says:
         its interpreter (in the runtime, never this host's), image and allowlist."""
         config = self._config
-        return RunRequest(run_key=run_key, command=(*config.interpreter, "-I", script), inputs=inputs,
+        return RunRequest(run_key=run_key, command=(*config.interpreter, "-I", "-B", script), inputs=inputs,
                           image=config.image, timeout_s=ATTEMPT_TIMEOUT_S, labels=labels or {},
                           allow=config.allow, allow_private=config.allow_private)
 
@@ -450,21 +523,32 @@ class RefundsPlugin:
         return {path: self._blob(key) for path, key in tree.items()
                 if path.startswith(("refunds/", "vendor/")) and path.endswith(".py")}
 
-    def _run_check(self, ref: str, run_key: str):
-        """Fast tests and invariants, run from the candidate's own code in the sandbox."""
+    def _check_request(self, ref: str, run_key: str):
+        """Prepare from the candidate's bytes, before dispatch."""
         cases = [{k: c[k] for k in PUBLIC_FIELDS} for c in self._cases(ref).values()]
-        record, files = self._executor.run(self._run_request(
-            run_key, "inputs/refunds/check_main.py",
-            self._staged_code(ref) | {
-                "rules.toml": self._file(ref, "rules/refunds.toml"),
-                "prompt.md": self._file(ref, "prompts/classify.md"),
-                "cases.json": canonical_json(cases),
-            },
-        ))
-        if record.status != "succeeded" or "out/check.json" not in files:
+        return self._run_request(run_key, "inputs/refunds/check_main.py", self._staged_code(ref) | {
+            "rules.toml": self._file(ref, "rules/refunds.toml"),
+            "prompt.md": self._file(ref, "prompts/classify.md"), "cases.json": canonical_json(cases)})
+
+    @staticmethod
+    def _parse_check(result):
+        record, files = result
+        if record.status != "succeeded":
             return {"check_ran": False}, {}
-        result = json.loads(files["out/check.json"])
-        return {"check_ran": True, **result["fast_tests"]}, result["invariants"]
+        try:
+            output = json.loads(files["out/check.json"])
+            fast, invariants = output["fast_tests"], output["invariants"]
+            if (not isinstance(fast, dict) or not fast or not all(type(v) is bool for v in fast.values())
+                    or not {"rules_file_valid", "prompt_has_placeholders"} <= set(fast)
+                    or not isinstance(invariants, dict) or not all(
+                        isinstance(v, dict) and {"passed", "violations"} <= set(v)
+                        and type(v["passed"]) is bool and type(v["violations"]) is int
+                        and v["violations"] >= 0 and v["passed"] == (v["violations"] == 0)
+                        for v in invariants.values())):
+                raise ValueError("invalid check output")
+        except (KeyError, ValueError, TypeError, UnicodeError):
+            return {"check_ran": False}, {}
+        return {"check_ran": True, **fast}, invariants
 
     def _patch_problem(self, patch, base) -> str | None:
         if not isinstance(patch, dict) or set(patch) != {"kind", "path", "base_digest", "content"}:
@@ -709,12 +793,7 @@ class RefundsPlugin:
                     (self._lease_until(run.timeout_s), operation_id, case_id, repeat, self._owner,
                      timestamp(self._clock()))).rowcount != 1:
                 return False
-            self._event(operation_id, case_id, repeat, "requested", {
-                "run_key": run.run_key, "command": list(run.command),
-                "inputs": {name: self._put_blob(data) for name, data in sorted(run.inputs.items())},
-                "image": run.image, "timeout_s": run.timeout_s, "labels": dict(run.labels),
-                "allow": list(run.allow), "allow_private": list(run.allow_private),
-                "digest": run.digest()})
+            self._event(operation_id, case_id, repeat, "requested", self._request_body(run))
             return True
 
     def _event(self, operation_id, case_id, repeat, event: str, body: dict) -> None:
@@ -731,43 +810,56 @@ class RefundsPlugin:
         """The run request recorded before dispatch, exactly, or None if there is
         none or it can't be rebuilt byte for byte."""
         body = self._events(operation_id, case_id, repeat).get("requested")
+        return self._request_from_body(body, _run_key(operation_id, case_id, repeat))
+
+    def _request_body(self, run):
+        return {"run_key": run.run_key, "command": list(run.command),
+                "inputs": {name: self._put_blob(data) for name, data in sorted(run.inputs.items())},
+                "image": run.image, "timeout_s": run.timeout_s, "labels": dict(run.labels),
+                "allow": list(run.allow), "allow_private": list(run.allow_private),
+                "digest": run.digest(), "executor": self._executor.describe()}
+
+    def _request_from_body(self, body, run_key):
         if body is None:
             return None
         try:
+            if not isinstance(body["executor"], dict):
+                return None
             request = RunRequest(
                 run_key=body["run_key"], command=tuple(body["command"]),
                 inputs={name: self._blob(key) for name, key in body["inputs"].items()},
                 image=body["image"], timeout_s=body["timeout_s"], labels=body["labels"],
                 allow=tuple(body["allow"]), allow_private=tuple(body["allow_private"]))
-        except (PluginRefused, KeyError, TypeError, AttributeError):
+            if (request.digest() != body["digest"] or request.run_key != run_key
+                    or any(digest_bytes(request.inputs[n]) != d for n, d in body["inputs"].items())):
+                return None
+            return request
+        except (PluginRefused, KeyError, TypeError, AttributeError, ValueError):
             return None
-        if request.digest() != body["digest"] or request.run_key != _run_key(operation_id, case_id, repeat):
-            return None
-        return request
 
-    def _read_back(self, recorded: RunRequest | None, until: float | None = None):
-        """(receipt status, (record, files) or None) for a recorded request, from an
-        executor that keeps receipts. run() is called only for a key whose receipt
-        is completed, so it replays that receipt and never launches; an unclaimed
-        or unreadable key is never run from here. A record that isn't a quiescent,
-        matching outcome of the recorded request raises, so it reads as no result.
-        Status and replay share one deadline (time.monotonic), each given only what
-        is left of it: READBACK_BUDGET_S, or less if `until` comes first."""
-        status_of = getattr(self._executor, "status", None)
-        if recorded is None or status_of is None:
-            return None, None  # nothing recorded, or no receipts to read (LocalExecutor)
+    def _read_back(self, recorded: RunRequest | None, until: float | None = None, *, binding=None):
+        """Status is useful only for attempt containment. Only the explicit
+        read_receipt capability can return a result; never call ordinary run.
+        Status and replay share one monotonic deadline, cancellation included."""
+        if recorded is None:
+            return None, None
         until = min(until if until is not None else float("inf"), time.monotonic() + READBACK_BUDGET_S)
+        status = None
         if until - time.monotonic() < MIN_READ_S:
             return None, None
-        try:
-            status = status_of(recorded.run_key, budget_s=until - time.monotonic())
-        except Exception:  # noqa: BLE001 - unreadable: nothing is known
-            return None, None
-        if status.state != "completed" or until - time.monotonic() < MIN_READ_S:
+        status_of = getattr(self._executor, "status", None)
+        if status_of:
+            try:
+                status = status_of(recorded.run_key, budget_s=until - time.monotonic())
+            except Exception:  # noqa: BLE001 - unreadable, no evidence of containment
+                return None, None
+        read = getattr(self._executor, "read_receipt", None)
+        if read is None or (status is not None and status.state != "completed") or (
+                until - time.monotonic() < MIN_READ_S):
             return status, None
         try:
-            return status, self._executor.run(recorded, budget_s=until - time.monotonic())
-        except Exception:  # noqa: BLE001 - not a known outcome of this request
+            return status, read(recorded, budget_s=until - time.monotonic(), binding=binding)
+        except Exception:  # noqa: BLE001 - unknown, including an older flag-rejecting CLI
             return status, None
 
     def _contained(self, status, recorded: RunRequest | None) -> dict | None:
@@ -789,7 +881,8 @@ class RefundsPlugin:
         Otherwise the attempt is unknown: a result read back now is appended as a
         late result, never counted; with none, it may be contained."""
         recorded = self._recorded_request(operation_id, case_id, repeat)
-        status, result = self._read_back(recorded, until)
+        body = self._events(operation_id, case_id, repeat).get("requested", {})
+        status, result = self._read_back(recorded, until, binding=body.get("executor"))
         if result and dispatcher and self._store_result(operation_id, case_id, repeat, *result):
             log.info("attempt %s read back from its receipt", recorded.run_key)
             return
@@ -815,42 +908,53 @@ class RefundsPlugin:
 
     def recover_attempts(self, *operation_ids: str, limit: int | None = None,
                          budget_s: float | None = None) -> int:
-        """Settle, from the executor's receipts, what can be settled of these
-        operations' attempts that are unknown (or claimed past their lease)
-        without a late result (see _settle). Nothing is ever dispatched: run() is
-        called only for a completed receipt, and every read has a short deadline.
+        """Compatibility entry point for explicit attempt recovery."""
+        return self.recover_receipts(*operation_ids, limit=limit, budget_s=budget_s)
 
-        Bounded for the reconcile sweep: with `limit`, only attempts that are due,
-        the most overdue first, at most `limit` of them, all of the receipt work
-        (status, replay, cancellation) done within `budget_s`. An attempt is due
-        from when it became unknown (its lease's end, if it expired unrecorded;
-        a row with neither counts as due now), then again after its backoff
-        (RECOVERY_BACKOFF_S, doubling), set before each ask. So new arrivals never
-        outrank an overdue retry, and one that hangs or keeps failing can't
-        starve the rest. Without a limit (an explicit call), every one now.
-        Returns how many were asked."""
+    def recover_receipts(self, *operation_ids: str, check_keys: tuple[str, ...] = (),
+                         limit: int | None = None, budget_s: float | None = None) -> int:
+        """One fair queue and budget for check and attempt receipts. The oldest
+        due item goes first across both kinds; backoff is committed before I/O.
+        No dispatch, owner transfer, new generation or workflow restart."""
         now = timestamp(self._clock())
         marks = ",".join("?" * len(operation_ids))
-        rows = self._db.execute(
+        attempts = self._db.execute(
             "SELECT a.operation_id, a.case_id, a.repeat, coalesce(p.next_at, CASE WHEN a.status = 'started' "
             "THEN a.lease_until END, ?), coalesce(p.polls, 0) "
             f"FROM attempts a LEFT JOIN attempt_polls p USING (operation_id, case_id, repeat) "
             f"WHERE a.operation_id IN ({marks}) AND (a.status = 'unknown' OR (a.status = 'started' "
             "AND a.lease_until <= ?)) AND NOT EXISTS (SELECT 1 FROM attempt_events e "
             "WHERE e.operation_id = a.operation_id AND e.case_id = a.case_id AND e.repeat = a.repeat "
-            "AND e.event = 'resolved') ORDER BY 4, 1, 2, 3", (now, *operation_ids, now)).fetchall()
+            "AND e.event = 'resolved')", (now, *operation_ids, now)).fetchall()
+        rows = [(due, "attempt", (op, case, repeat), polls) for op, case, repeat, due, polls in attempts]
+        marks = ",".join("?" * len(check_keys))
+        rows += [(due, "check", (key,), polls) for key, due, polls in self._db.execute(
+            f"SELECT idempotency_key, next_at, polls FROM check_receipts WHERE idempotency_key IN ({marks}) "
+            "AND record_id IS NULL", check_keys)]
+        rows.sort()
         if limit is not None:
-            rows = [r for r in rows if r[3] <= now][:limit]
+            rows = [r for r in rows if r[0] <= now][:limit]
         until, asked = None if budget_s is None else time.monotonic() + budget_s, 0
-        for operation_id, case_id, repeat, _, polls in rows:
+        for _, kind, ids, polls in rows:
             if until is not None and until - time.monotonic() < MIN_READ_S:
                 break
             backoff = min(RECOVERY_BACKOFF_S * 2 ** min(polls, 20), RECOVERY_BACKOFF_MAX_S)
-            self._db.execute(
-                "INSERT INTO attempt_polls VALUES (?, ?, ?, 1, ?) ON CONFLICT DO UPDATE SET "
-                "polls = polls + 1, next_at = excluded.next_at",
-                (operation_id, case_id, repeat, timestamp(self._clock() + timedelta(seconds=backoff))))
-            self._settle(operation_id, case_id, repeat, dispatcher=False, until=until)
+            next_at = timestamp(self._clock() + timedelta(seconds=backoff))
+            if kind == "attempt":
+                self._db.execute(
+                    "INSERT INTO attempt_polls VALUES (?, ?, ?, 1, ?) ON CONFLICT DO UPDATE SET "
+                    "polls = polls + 1, next_at = excluded.next_at", (*ids, next_at))
+                self._settle(*ids, dispatcher=False, until=until)
+            else:
+                self._db.execute("UPDATE check_receipts SET polls = polls + 1, next_at = ? "
+                                 "WHERE idempotency_key = ? AND record_id IS NULL", (next_at, *ids))
+                request_digest = self._db.execute("SELECT request_digest FROM check_receipts "
+                                                  "WHERE idempotency_key = ?", ids).fetchone()[0]
+                try:
+                    self.read_check(idempotency_key=ids[0], request_digest=request_digest,
+                                    budget_s=READBACK_BUDGET_S if until is None else until - time.monotonic())
+                except PluginRefused:
+                    pass  # absence never resolves a check or grants containment
             asked += 1
         return asked
 

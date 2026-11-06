@@ -211,7 +211,7 @@ class FailingAttempts(LocalExecutor):
     def run(self, request):
         if not request.run_key.startswith("check/"):
             request = type(request)(**{**request.__dict__,
-                                       "command": (sys.executable, "-I", "-c", "raise SystemExit(3)")})
+                                       "command": (sys.executable, "-I", "-B", "-c", "raise SystemExit(3)")})
         return super().run(request)
 
 

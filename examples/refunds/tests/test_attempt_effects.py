@@ -143,7 +143,9 @@ def test_a_check_with_a_key_runs_once_and_a_lost_one_is_unknown(world):
         with pytest.raises(PluginRefused, match="idempotency_key_reused"):
             plugin.check([{"kind": "rules"}], base_ref=base, idempotency_key="eitl-check")
         # A check whose process ran but whose receipt was never written:
-        plugin._db.execute("INSERT INTO check_receipts VALUES ('eitl-lost', ?, NULL)",
+        plugin._db.execute("INSERT INTO check_receipts "
+                           "(idempotency_key, request_digest, context, owner, lease_until, status, next_at) "
+                           "VALUES ('eitl-lost', ?, '{}', 'dead', '2000', 'unknown', '2000')",
                            (digest({"patches": [], "base_ref": base}),))
         with pytest.raises(PluginRefused, match="unknown_result"):
             plugin.check([], base_ref=base, idempotency_key="eitl-lost")

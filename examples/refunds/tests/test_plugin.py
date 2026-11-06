@@ -104,7 +104,7 @@ def test_golden_membership_cannot_be_written_through_the_plugin(plugin):
     assert extras == {"run_pending", "model_calls", "conformance_load_fixtures",
                       "conformance_remove_fixtures", "materialise_revision", "profile",
                       "close", "export_tree", "import_tree", "recover_attempts", "expected_revision",
-                      "restore_revision"}
+                      "restore_revision", "read_check", "recover_receipts"}
     golden = plugin.get_golden(plugin.describe()["source_ref"])
     assert len(golden["cases"]) == 50 and golden["version"] == 0
     assert "message" not in json.dumps(golden)

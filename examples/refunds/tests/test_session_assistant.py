@@ -257,7 +257,7 @@ def test_eitl_05_a_session_killed_mid_answer_reopens_byte_for_byte(world):
     reg.say(session, "Yes. Draft it.", actor="ana", request_id=rid())
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": os.pathsep.join(
         [str(ROOT / "src"), str(ROOT / "examples/refunds"), str(HERE)])}
-    proc = subprocess.Popen([sys.executable, str(HERE / "session_support.py"), str(world.root), session],
+    proc = subprocess.Popen([sys.executable, "-B", str(HERE / "session_support.py"), str(world.root), session],
                             env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     line = []
     reader = threading.Thread(target=lambda: line.append(proc.stdout.readline()), daemon=True)

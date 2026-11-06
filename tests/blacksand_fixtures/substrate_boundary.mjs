@@ -75,6 +75,21 @@ if (mode === "admission") {
     objects_left: live.objects.length };
 } else if (mode === "request-digest") {
   answer = payload.map((args) => requestDigest(runSpec(args.filter((a) => a !== "--json"))));
+ } else if (mode === "receipt-replay") {
+  const spec = runSpec(payload.args.filter((a) => a !== "--json"));
+  const cluster = fakeCluster("", workspaceTar({"out/argv.json": "[]\n"}));
+  const base = cluster.kubectl;
+  const record = await runOnce(spec, deps(async (args, options) => {
+    const result = await base(args, options);
+    if (payload.failed && args[0] === "exec" && args.at(-1) === "run") return {...result, status: 7};
+    return result;
+  }, () => Date.now(), "d"));
+  let forbidden_calls = 0;
+  const forbid = () => { forbidden_calls++; throw new Error("dispatch dependency called during replay"); };
+  const replay = runSpec([...payload.args.filter((a) => a !== "--json"), "--replay-only"]);
+  const replayed = await runOnce(replay, {kubectl: forbid, now: forbid, randomHex: forbid,
+    bundle: forbid, progress: forbid, sleep: forbid});
+  answer = {record, replayed, forbidden_calls, digest: requestDigest(spec), replay_digest: requestDigest(replay)};
 } else if (mode === "claim") {
   const spec = runSpec(payload.args.filter((a) => a !== "--json"));
   let reached;

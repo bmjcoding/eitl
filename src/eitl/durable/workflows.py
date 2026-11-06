@@ -38,6 +38,11 @@ DEPLOY = {"start_to_close_timeout": timedelta(minutes=30), "heartbeat_timeout": 
 EFFECT = {"start_to_close_timeout": timedelta(seconds=60), "schedule_to_close_timeout": timedelta(minutes=5),
           "retry_policy": RetryPolicy(initial_interval=timedelta(seconds=1),
                                               maximum_interval=timedelta(seconds=5), maximum_attempts=3)}
+# A check's command takes 60 s, plus the runner's 1800 s setup/export
+# allowance, 300 s termination grace, 2 s kill wait and 60 s receipt read.
+# Timeout attributes can change compatibly; activity types, ids and ordering stay.
+CHECK_EFFECT = {**EFFECT, "start_to_close_timeout": timedelta(minutes=40),
+                "schedule_to_close_timeout": timedelta(minutes=45)}
 STEP = {"start_to_close_timeout": timedelta(seconds=60),
         "retry_policy": RetryPolicy(initial_interval=timedelta(seconds=1),
                                     maximum_interval=timedelta(seconds=2), maximum_attempts=5)}
@@ -184,6 +189,8 @@ class _Run:
 
     async def _effect(self, activity_id: str, target: str, scope: str, request: dict, options=None) -> dict:
         self._open_effect = activity_id
+        if options is None and target == "plugin.check":
+            options = CHECK_EFFECT
         result = await workflow.execute_activity(
             "perform_effect", {"target": target, "scope": scope, "request": request},
             activity_id=activity_id, **(options or EFFECT))

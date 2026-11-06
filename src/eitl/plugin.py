@@ -75,6 +75,16 @@ class Plugin(Protocol):
         Read only, and never case data."""
 
 
+class CheckReceipts(Protocol):
+    """Optional check recovery. A missing claim must remain unknown; this API
+    never prepares or dispatches. Full request bytes stay with the plugin."""
+
+    def read_check(self, *, idempotency_key: str, request_digest: str, budget_s: float) -> dict: ...
+
+    def recover_receipts(self, *operation_ids: str, check_keys: tuple[str, ...],
+                         limit: int, budget_s: float) -> int: ...
+
+
 class ConformanceHarness(Protocol):
     """What the conformance kit needs from a target besides the operations.
 
