@@ -148,7 +148,7 @@ class GitShipping:
     def pr(self, register, profile: str, rc) -> str:
         """The PR: a commit on the head, same tree, whose message is the PR's body."""
         head = rc.head["commit"]
-        return self.repo.commit(self.repo.git("rev-parse", f"{head}^{{tree}}"), head, pr_message(register, rc))
+        return self.repo.commit(self.repo.tree_id(head), head, pr_message(register, rc))
 
 
 # -- moving refs to match the register ---------------------------------------------

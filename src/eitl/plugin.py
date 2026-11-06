@@ -6,6 +6,7 @@ wire format. Refusals raise PluginRefused with a code and a message that names
 ids only, never case values.
 """
 
+from collections.abc import Callable
 from typing import Protocol
 
 PROTOCOL_VERSION = "0.1"
@@ -51,7 +52,7 @@ class Plugin(Protocol):
     def get_full_case(self, case_id: str, *, token: str, actor: str) -> dict:
         """Unredacted values; refused for any other case, person or a non-expert."""
 
-    def check(self, patches: list[dict], *, base_ref: str) -> dict:
+    def check(self, patches: list[dict], *, base_ref: str, idempotency_key: str | None = None) -> dict:
         """Check evidence: patch applies, fast tests, each invariant by name, footprint, tiers."""
 
     def submit_run(self, request: dict, *, idempotency_key: str) -> str:
@@ -126,3 +127,9 @@ class ConformanceHarness(Protocol):
         prompt file is a symlink, whose prompt directory is a symlink, whose root is a
         symlink, or whose prompt file is a hard link, each to protected text holding
         `canary` outside the source. Cleans up on exit."""
+
+
+class LocalDriver(Protocol):
+    """Explicit local development capability; never offered by a remote binding."""
+
+    local_driver: Callable[..., int]

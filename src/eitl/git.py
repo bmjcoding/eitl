@@ -159,6 +159,9 @@ class Repo:
             found[path] = meta.split()[2]
         return found
 
+    def tree_id(self, commit: str) -> str:
+        return self.git("rev-parse", f"{commit}^{{tree}}")
+
     def commit(self, tree: str, parent: str | None, message: str) -> str:
         return self.git("commit-tree", tree, *(("-p", parent) if parent else ()), "-m", message)
 

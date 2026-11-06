@@ -221,6 +221,7 @@ class RefundsPlugin:
         clock=utc_now,
         grant_ttl: timedelta = timedelta(minutes=15),
     ):
+        self.local_driver = self.run_pending  # explicit local capability, absent from HTTPS bindings
         self._identities = identities
         self._executor = executor
         if not isinstance(execution, ExecutionConfig):

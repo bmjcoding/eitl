@@ -45,7 +45,7 @@ from ..seals import DEVELOPMENT_SEAL
 from . import html as H
 from .auth import Acting, Attestations, Busy, Session, Sessions, WebIdentities, acting
 from .config import Config
-from .oidc import Client, HttpClient, OidcError, UrllibClient, pkce
+from .oidc import Client, HttpClient, OidcError, ProxyRPClient, UrllibClient, pkce
 
 log = logging.getLogger("eitl.web")
 SESSION_COOKIE = "__Host-eitl"
@@ -172,7 +172,8 @@ class App:
         over this service's identity adapter and attestations."""
         self.config, self.clock = config, clock or time.time
         http = http or UrllibClient()
-        self.clients = {name: Client(p, http, self.clock, monotonic or time.monotonic)
+        self.clients = {name: Client(p, ProxyRPClient(p, redirect_uri=config.redirect_uri) if p.proxy else http,
+                                     self.clock, monotonic or time.monotonic)
                         for name, p in config.providers.items()}
         self.identities = WebIdentities(config)
         self.attestations = Attestations(self.clock)
