@@ -11,6 +11,9 @@ from helpers import IDENTITIES, PROFILE, drive, rid, sign
 
 from eitl.identity import DEVELOPMENT_SIGNING, Identity, signing_intent
 from eitl.register import Refused
+from eitl.seals import SealKeys
+
+TEST_SEALS = SealKeys("test", {"test": b"synthetic seal test key".ljust(32, b".")})
 
 ACCESS = {"roles": {"expert": ["x"]}, "sign_level": "approve"}
 
@@ -53,7 +56,7 @@ class Issued:
 def attest(reg):
     """From here on, this register signs only with attestations."""
     adapter, policy = SignedIn(), Issued()
-    reg._identities, reg._signing_policy = adapter, policy
+    reg._identities, reg._signing_policy, reg._seals = adapter, policy, TEST_SEALS
     return adapter, policy
 
 
@@ -143,7 +146,7 @@ def test_the_profiles_required_level_is_checked_at_the_subjects_version(tmp_path
     seed.add_profile(replace(PROFILE, version=2, access={"roles": ACCESS["roles"]}),
                      passing_report(replace(PROFILE, version=2)))  # a later version drops the level
     adapter, policy = SignedIn(), Issued()
-    reg = Register(path, identities=adapter, signing=policy, gates=SwitchGate(), clock=Clock(),
+    reg = Register(path, identities=adapter, signing=policy, seals=TEST_SEALS, gates=SwitchGate(), clock=Clock(),
                    shipping=FakeShipping())
     adapter.attestation = policy.add(intent=_intent(reg, ruling_id), levels=[])
     with pytest.raises(Refused, match="step_up"):  # the subject's version (1) needs "approve"

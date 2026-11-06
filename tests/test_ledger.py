@@ -420,7 +420,7 @@ def test_a_released_request_is_never_started_again_and_release_waits_for_every_e
 
 
 def test_a_contained_attempt_stops_blocking_successors_but_never_settles(reg):
-    """Decision 41: an unknown attempt whose claim was its recorded request, with no
+    """an unknown attempt whose claim was its recorded request, with no
     egress, holds back no successor and no reservation; the evidence it stands behind
     stays undecided, and a late result still resolves it."""
     ledger = reg.ledger

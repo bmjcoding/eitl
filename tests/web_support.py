@@ -13,6 +13,7 @@ from helpers import PLUGINS, PROFILE, Clock, FakePlugin, FakeShipping, new_regis
 
 from eitl.gates import Decision, GateResult
 from eitl.register import Register
+from test_signing_identity import TEST_SEALS
 from eitl.web.app import TRIPWIRE, App
 from eitl.web.config import parse
 
@@ -155,16 +156,16 @@ class Web:
         # the seeding register: local identities, development signing
         self.seed = new_register(str(self.path), gate=self.gate, profile=WEB_PROFILE)
         service = SERVICE | {"providers": {"corp": SERVICE["providers"]["corp"] | {"audiences": list(audiences)}}}
-        self.config = parse(service, PEOPLE, secrets={"corp": SECRET})
+        self.config = parse(service, PEOPLE, secrets={"corp": SECRET}, seals=TEST_SEALS)
         plugins = dict(PLUGINS, refunds=plugin)
-        self.app = App(self.config, lambda identities, signing: Register(
-            self.path, identities=identities, signing=signing, gates=self.gate, clock=Clock(),
+        self.app = App(self.config, lambda identities, signing, seals: Register(
+            self.path, identities=identities, signing=signing, seals=seals, gates=self.gate, clock=Clock(),
             shipping=FakeShipping(), plugins=plugins), http=self.idp, clock=self.now, monotonic=self.now,
             assistant=assistant, max_pending=max_pending)
 
     @staticmethod
     def config_only():
-        return parse(SERVICE, PEOPLE, secrets={"corp": SECRET})
+        return parse(SERVICE, PEOPLE, secrets={"corp": SECRET}, seals=TEST_SEALS)
 
     def browser(self) -> Browser:
         return Browser(self.app)

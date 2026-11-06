@@ -25,6 +25,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from ..canonical import digest
+from ..seals import SealKeys, load as load_seals
 
 
 class ConfigError(ValueError):
@@ -80,7 +81,8 @@ class Config:
     public_origin: str
     providers: dict[str, Provider]
     people: dict[tuple[str, str], str]  # (issuer, subject) -> person
-    development: bool = False  # allows a register that signs without sign-in (DEVELOPMENT_SIGNING)
+    development: bool = False  # allows explicit development signing and seals
+    seals: SealKeys | None = field(default=None, repr=False)
 
     @property
     def redirect_uri(self) -> str:
@@ -113,10 +115,10 @@ def _https(url, where) -> str:
     return url
 
 
-def parse(service: dict, people: dict, *, secrets: dict[str, str]) -> Config:
+def parse(service: dict, people: dict, *, secrets: dict[str, str], seals: SealKeys | None = None) -> Config:
     """Build the configuration from the two parsed files; `secrets` holds each
     provider's client secret by provider name."""
-    _keys(service, ("public_origin", "providers", "people"), ("development",))
+    _keys(service, ("public_origin", "providers", "people"), ("development", "seal_keys_file"))
     if not isinstance(service.get("development", False), bool):
         raise ConfigError("development is true or false")
     origin = _https(service["public_origin"], "public_origin")
@@ -157,7 +159,7 @@ def parse(service: dict, people: dict, *, secrets: dict[str, str]) -> Config:
         if key in table:
             raise ConfigError("a principal is listed twice")
         table[key] = row["person"]
-    return Config(origin, providers, table, service.get("development", False))
+    return Config(origin, providers, table, service.get("development", False), seals)
 
 
 def load(path) -> Config:
@@ -174,4 +176,5 @@ def load(path) -> Config:
             raise ConfigError(f"providers.{name}: the client secret file is empty")
         secrets[name] = secret
     people = tomllib.loads((path.parent / service["people"]).read_text())
-    return parse(service, people, secrets=secrets)
+    seals = load_seals(path.parent / service["seal_keys_file"]) if "seal_keys_file" in service else None
+    return parse(service, people, secrets=secrets, seals=seals)

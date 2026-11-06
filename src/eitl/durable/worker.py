@@ -8,7 +8,7 @@ receipts, whether or not anything is driving them, and an attempt still
 started when its workflow has closed is unknown too. After all of that is
 committed, the periodic sweep reads back a bounded number of lost attempts'
 executor receipts (a late result resolves an unknown; a contained one stops
-blocking successors, decision 41). A grant's issuance past
+blocking successors). A grant's issuance past
 its deadline is unknown. A closed request whose effects have all settled
 releases its scope. The sweep runs at worker start, every SWEEP_EVERY seconds
 under supervision (a worker whose sweep keeps failing stops, so whatever

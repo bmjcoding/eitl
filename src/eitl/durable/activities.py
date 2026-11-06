@@ -64,7 +64,8 @@ class _NoJudge:
 class Activities:
     def __init__(self, register_path, plugin: Callable, *, reviewer: Reviewer | None = None,
                  targets: Iterable[Target] = (), reader: str = "bot", identities=None, gates=None,
-                 repo=None, coordinator=None, client=None, task_queue: str | None = None, signing=None):
+                 repo=None, coordinator=None, client=None, task_queue: str | None = None, signing=None,
+                 seals=None, development: bool = False):
         self._path = register_path
         self._plugin = plugin
         self._reviewer = reviewer or Reviewer(_NoJudge(), model="none", prompt="", version="0")
@@ -72,7 +73,7 @@ class Activities:
         self._identities, self._gates = identities or LocalIdentities({}), gates or NoEvidence()
         # The register's signing policy. Activities sign nothing, but which approvals
         # count depends on it (a development signature only under DEVELOPMENT_SIGNING).
-        self._signing = signing
+        self._signing, self._seals, self._development = signing, seals, development
         self._repo, self._coordinator = repo, coordinator  # source control and the deploy coordinator
         self._client, self._queue = client, task_queue  # to start the cutoff's release candidate
         shipping = (CoordinatorDeploy(coordinator, heartbeat=activity.heartbeat),) if coordinator else ()
@@ -92,6 +93,7 @@ class Activities:
 
     def _register(self):
         return closing(Register(self._path, identities=self._identities, gates=self._gates, signing=self._signing,
+                                seals=self._seals, development=self._development,
                                 shipping=(GitShipping(self._repo, self._plugin, reader=self._reader)
                                           if self._repo else None)))
 

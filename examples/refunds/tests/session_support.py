@@ -13,6 +13,8 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
+from eitl.seals import DEVELOPMENT_SEAL
+
 from eitl.evidence import EvidenceGate
 from eitl.execution import LocalExecutor
 from eitl.identity import DEVELOPMENT_SIGNING
@@ -53,7 +55,7 @@ class SessionWorld:
 
     def open(self) -> Register:
         return Register(self.root / "register.sqlite3", identities=IDENTITIES,
-                        signing=DEVELOPMENT_SIGNING, gates=EvidenceGate(),
+                        signing=DEVELOPMENT_SIGNING, seals=DEVELOPMENT_SEAL, development=True, gates=EvidenceGate(),
                         plugins={"refunds": self.plugin})
 
 

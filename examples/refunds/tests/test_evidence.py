@@ -10,6 +10,8 @@ from datetime import timedelta
 
 import pytest
 
+from eitl.seals import DEVELOPMENT_SEAL
+
 from eitl.canonical import digest
 from eitl.effects import EffectFailed, effect_key, perform
 from eitl.evaluation import (
@@ -521,7 +523,7 @@ def test_a_cached_tier_request_runs_full_and_records_why(world):
 def test_expired_or_tampered_evidence_is_undecided(world):
     reg = world.register
     ruling_id, evaluation = evaluated(world, RULING_RULES)
-    later = Register(world.root / "register.sqlite3", identities=IDENTITIES, signing=DEVELOPMENT_SIGNING, gates=EvidenceGate(),
+    later = Register(world.root / "register.sqlite3", identities=IDENTITIES, signing=DEVELOPMENT_SIGNING, seals=DEVELOPMENT_SEAL, development=True, gates=EvidenceGate(),
                      clock=lambda: utc_now() + timedelta(days=31))
     result = EvidenceGate().evaluate("validate", later.subject(ruling_id).manifest, later)
     assert "the evidence has expired" in result.reasons

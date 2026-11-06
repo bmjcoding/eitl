@@ -5,7 +5,7 @@ an immutable intent (kind, target, request digest, guarantee), and insert-only
 events:
 
     started -> succeeded | failed | unknown;  unknown -> resolved
-    unknown -> contained -> resolved  (planned attempts only, decision 41)
+    unknown -> contained -> resolved  (planned attempts only)
     not_dispatched (an intent the receiver's own receipt proves never ran)
 
 The order is enforced by a trigger in the register file, so it holds for any
@@ -145,7 +145,7 @@ class Effect:
     @property
     def blocks(self) -> bool:
         """Whether it holds back successor work: anything unsettled, except an
-        unknown attempt shown contained (decision 41)."""
+        unknown attempt shown contained."""
         return not self.settled and self.state != "contained"
 
 

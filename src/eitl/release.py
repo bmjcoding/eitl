@@ -254,7 +254,7 @@ def pr_message(register, rc) -> str:
             continue
         ruling = register.get(item["id"])
         approvals = ", ".join(f"{s.capacity} {s.signer}" for s in ruling.signatures
-                              if s.decision == "approve" and s.subject_id == ruling.subject_id)
+                              if s.verified and s.decision == "approve" and s.subject_id == ruling.subject_id)
         counts = ruling_effect(register.subject(ruling.id).manifest["evaluation_context_id"], register)
         lines += [f"- {ruling.id}: {ruling.content['statement']}", f"  scope: {ruling.content['scope']}",
                   f"  approvals: {approvals}", f"  dry run {ruling.content['dry_runs']}: {counts}", ""]
