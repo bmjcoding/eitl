@@ -12,6 +12,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from .identity import audit_json
+from .service_client import bounded_file
 
 _DEVELOPMENT_KEY = b"eitl public development approval seal key; never production"
 _DEVELOPMENT_ID = "development"
@@ -57,16 +58,18 @@ def mac(key: bytes, row: dict) -> str:
     return hmac.digest(key, payload(row), "sha256").hex()
 
 
-def load(path) -> SealKeys:
+def load(path, *, read=None) -> SealKeys:
     """File-delivered configuration: active = "id", [keys] id = "raw-key-file".
 
     Paths are relative to this TOML file. No key bytes or secret values appear in
     errors or repr. The caller delivers private key files; this never creates any.
     """
     path = Path(path)
-    document = tomllib.loads(path.read_text())
+    read = read or (lambda p, limit, *, private=False: bounded_file(p, limit))
+    document = tomllib.loads(read(path, 65536).decode("utf-8"))
     if (set(document) != {"active", "keys"} or not isinstance(document["active"], str)
             or not isinstance(document["keys"], dict) or not all(
                 isinstance(v, str) and v for v in document["keys"].values())):
         raise ValueError("seal configuration names an active key and key files")
-    return SealKeys(document["active"], {k: (path.parent / v).read_bytes() for k, v in document["keys"].items()})
+    return SealKeys(document["active"], {k: read(path.parent / v, 4096, private=True)
+                                         for k, v in document["keys"].items()})

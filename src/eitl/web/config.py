@@ -200,11 +200,13 @@ def parse(service: dict, people: dict, *, secrets: dict[str, str], seals: SealKe
     return Config(origin, providers, table, service.get("development", False), seals)
 
 
-def load(path) -> Config:
+def load(path, *, read=None) -> Config:
     """Read the service file, the people file it names and each client secret
     file (paths relative to the service file)."""
     path = Path(path)
-    service = tomllib.loads(path.read_text())
+    from ..service_client import bounded_file
+    read = read or (lambda p, limit, *, private=False: bounded_file(p, limit))
+    service = tomllib.loads(read(path, 65536).decode("utf-8"))
     if not isinstance(service.get("providers"), dict) or not isinstance(service.get("people"), str):
         raise ConfigError("the service file names its providers and its people file")
     secrets = {}
@@ -214,10 +216,10 @@ def load(path) -> Config:
                 if field in p["proxy"]:
                     p["proxy"][field] = str(path.parent / p["proxy"][field])
             continue
-        secret = (path.parent / str(p.get("client_secret_file", ""))).read_text().strip()
+        secret = read(path.parent / str(p.get("client_secret_file", "")), 4096, private=True).decode("utf-8").strip()
         if not secret:
             raise ConfigError(f"providers.{name}: the client secret file is empty")
         secrets[name] = secret
-    people = tomllib.loads((path.parent / service["people"]).read_text())
-    seals = load_seals(path.parent / service["seal_keys_file"]) if "seal_keys_file" in service else None
+    people = tomllib.loads(read(path.parent / service["people"], 65536).decode("utf-8"))
+    seals = load_seals(path.parent / service["seal_keys_file"], read=read) if "seal_keys_file" in service else None
     return parse(service, people, secrets=secrets, seals=seals)

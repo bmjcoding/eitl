@@ -65,7 +65,7 @@ class Activities:
     def __init__(self, register_path, plugin: Callable, *, reviewer: Reviewer | None = None,
                  targets: Iterable[Target] = (), reader: str = "bot", identities=None, gates=None,
                  repo=None, coordinator=None, client=None, task_queue: str | None = None, signing=None,
-                 seals=None, development: bool = False):
+                 seals=None, development: bool = False, ref_factory=GitRef):
         self._path = register_path
         self._plugin = plugin
         self._reviewer = reviewer or Reviewer(_NoJudge(), model="none", prompt="", version="0")
@@ -74,6 +74,7 @@ class Activities:
         # The register's signing policy. Activities sign nothing, but which approvals
         # count depends on it (a development signature only under DEVELOPMENT_SIGNING).
         self._signing, self._seals, self._development = signing, seals, development
+        self._ref_factory = ref_factory
         self._repo, self._coordinator = repo, coordinator  # source control and the deploy coordinator
         self._client, self._queue = client, task_queue  # to start the cutoff's release candidate
         shipping = (CoordinatorDeploy(coordinator, heartbeat=activity.heartbeat),) if coordinator else ()
@@ -234,7 +235,7 @@ class Activities:
         ref = {"main": MAIN, "branch": branch(a["profile"], a["period"]),
                "pr": pull(a["profile"], a["period"])}[a["ref"]]
         with self._register() as reg:
-            moved = move(reg, GitRef(self._repo, reg.ledger), a["profile"], ref)
+            moved = move(reg, self._ref_factory(self._repo, reg.ledger), a["profile"], ref)
         return {"moved": moved is not None}
 
     @activity.defn(name="release_plan")

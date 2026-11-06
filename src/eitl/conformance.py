@@ -41,6 +41,11 @@ FIXTURE_COUNT = 3
 MAX_ADVANCES = 200
 UNSCANNED = "get_full_case"  # the authorised path, which must return the canaries
 SOURCE_VARIANTS = ("regular", "file_symlink", "parent_symlink", "root_symlink", "hard_link")
+# Completed phases for KIT_VERSION. These are not the protocol operation names:
+# planting exercises full-case reads, and ingestion/cleanup have their own phases.
+PHASES = frozenset(("describe", "source_ingestion", "plant", "get_golden", "get_artifacts",
+                    "get_case", "grant_full_case", "check", "submit_run", "get_operation",
+                    "grade", "cancel", "cleanup"))
 
 
 @dataclass
