@@ -57,30 +57,84 @@ Every command runs in one `BEGIN IMMEDIATE` transaction. The subject id, the req
 and the gates are checked in the same transaction that writes the signature and the
 transition.
 
-**An approval row is a record, not an authority (decision 42).** The triggers hold the shape
-of every signature and decision for any writer, but what *counts* as an approval is decided
-where it is read, by one verifier (`Register._verify`) for every kind: ruling signatures,
-founding adoption, membership changes, revision sign-offs (rulings' and golden corrections'),
-engineering sign-offs, an artifact's author's signature, the lead's release review and tripwire
-clearance. Every one of those is a signature, so a row counts only if the signing boundary
-recorded how it was signed, as that boundary would have on this register: a sign-in whose
-attestation it consumed (`signing_uses`) and whose principal the identity adapter maps to the
-row's person, or the named development policy, which counts only on a register signing under it
-(so a development signature never counts on the web service's). Then its person must be exactly
-that canonical person holding the capacity's role in the profile now, as the identity adapter
-says (through the profile's bindings for an adapter that reports groups). An adapter that knows
-a person only while they act (the web service's sign-in) can't say that for anyone else, so for
-them the roles the boundary checked at signing stand, for a sign-in it maps to that person;
-leaving the people table takes them away. Its capacity and decision are the kind's, an author row is the
-subject's author and a validator (or a lead approving) never is, and per ref a person and a
-capacity count once. Only counted rows take a "once" or quorum slot, so a row written by hand
-never keeps a real signer out; the triggers no longer refuse a second row for that reason. A
-ruling's state still follows its transitions, but build, merge, expedite, joins and sessions
-use a ruling only if every signed move since it last entered draft rests on counted signatures
-(`_ruling_unverified`). The verifier's first step is `Register._sealed`, the seam for the
-register's seal: a MAC over each approval's verified fields, with its key outside the database.
-That seal is its own block; until it lands, a row written by hand, with a boundary record, that
-names someone who holds the role is still counted.
+**An approval row is a record, not authority.** One verifier (`Register._verify`)
+counts ruling signatures, founding adoption, membership changes, revision and engineering
+sign-offs, artifact signatures, release reviews, tripwire clearances, adjudications,
+invariant decisions and engineering queue decisions. Every signed row carries an
+HMAC-SHA256 receipt issued only after the command's checks and authentication. The
+receipt binds its sequence and row/request identities, kind, exact reference or subject,
+ruling and epoch where applicable, canonical person, capacity, decision, reason, time,
+roles verified at signing, authentication audit, exact profile version, command intent
+and key id. Sorted, finite UTF-8 JSON preserves fractional authentication dates.
+Comparison is constant-time. The key never enters SQLite, evidence or Temporal history.
+
+The verifier also requires the capacity's role in the sealed signing-time snapshot,
+the allowed decision and a surviving canonical identity mapping. Sign-in approvals
+require the consumed attestation audit and the same `(issuer, subject) -> person`
+mapping in the people table; changing a browser's current groups cannot rewrite an
+old approval. Local adapters additionally require the person still holds the role,
+preserving local role revocation. A later promotion cannot authorize an unsigned row
+or supply a role missing when it was signed. The author, distinct-person and quorum
+rules still apply. Only verified rows consume a once or quorum slot. Signed request-id replay checks
+require a sealed, authenticated receipt; unsigned host grades have a separate replay namespace.
+An ordinary SQL INSERT naming even the
+real lead, or copying a consumed authentication,
+counts for nothing. Audit reads retain such rows (`Signature.verified` distinguishes
+them); document approval lists and all approval consumers count verified receipts.
+A ruling's transition history remains an audit of state changes, but shipping, joins,
+expedite and session consumers require every signed move since draft to rest on
+verified signatures (`_ruling_unverified`). Shape and append-only triggers still apply
+to every connection; once checks for adjudications and invariants use the verifier.
+Release events preserve historical status; membership governance still needs both
+verified proposer and validator approvals. Merge rechecks the approvals for each
+included membership change and exact answer-key correction manifest. A passing build,
+full run or final release review cannot replace an item's missing approval.
+An artifact's confirmation is spent only by its verified author signature, including
+a golden correction's author before validation. Retrying its creation uses that sealed
+author receipt to return the same result; a changed intent or signer is refused.
+Unsigned artifact records and general workflow receipt-cache rows reserve neither
+its confirmation nor its signing request id.
+
+**Approval seal configuration and lifecycle.** `Register(seals=SealKeys(active, keys))`
+takes one active signing key id and a set of retained verification keys. Values are
+private raw bytes of at least 32 bytes, held only in memory. With no configured keys,
+a register counts no approvals and refuses to sign; there is no default key. Deliver
+keys as private files outside the repository and database, with access restricted to
+the service operator. `eitl.seals.load(path)` reads a TOML configuration:
+
+```toml
+active = "current"
+[keys]
+current = "/run/secrets/approval-current"
+previous = "/run/secrets/approval-previous"
+```
+
+Key files contain raw bytes (no whitespace trimming or base64 decoding). Keep the same
+configuration available to the web service and Temporal worker's Activities:
+`Activities(..., seals=keys, identities=identities)`. Activities forward it to every
+register they open; keys are never workflow arguments or results. The worker's admission
+reader needs no keys because it checks request shape and provenance, never approval.
+The web service file names `seal_keys_file = "approval-keys.toml"`; its factory is
+`open_register(identities, signing, seals)` and must pass all three to `Register`.
+Startup refuses absent keys or a factory using different keys or signing policy.
+
+Rotate by deploying the new key to every reader's verification set first, then switching
+the active id, retaining old keys for as long as their approvals must count. Never reuse
+an id for different bytes. Removing an old verification key makes its receipts stop
+counting; losing keys loses the ability to verify those approvals. Back up the key
+configuration separately under the same access controls; do not re-seal database rows
+or silently accept old unsealed approvals. Registers made under the earlier schema
+must be recreated (none are deployed); real approvals must be made again by their signers.
+An HMAC proves issuance by the trusted service, not independent public authorship.
+Compromise of the service/key files or modification of application code is outside this
+boundary; ordinary SQL INSERTs with all triggers installed are inside it.
+
+Local tools and tests can explicitly select `DEVELOPMENT_SEAL` together with
+`DEVELOPMENT_SIGNING` and `development=True`. Its public bytes are reserved and refused
+by `SealKeys` under every key id, so accidentally configuring them as a real key cannot
+make development receipts count. Development seals count only in that explicit mode.
+The web service also needs its own `development = true` and matching explicit key
+configuration to permit development wiring; that switch never selects either policy.
 
 ### Step 2: synthetic target and plugin (`examples/refunds/`, plus core interfaces)
 
@@ -294,7 +348,7 @@ same way, so an upgrade means recreating the store.
 
 **Sealed lost attempts are contained.** An unknown attempt whose claim is exactly the
 recorded request (`request_sha256 == substrate_request_digest(recorded)`) and whose
-request granted no egress is `contained` (decision 41): it never counts, but stops
+request granted no egress is `contained`: it never counts, but stops
 blocking successors. `LocalExecutor` attempts are never contained: it keeps no receipts
 and has no network policy.
 
@@ -307,7 +361,7 @@ steps need); `BlacksandExecutor` uses it when a request names no image.
 
 - **The runner is operator-side only.** The executor runs on the operator's runner, a
   process outside the cluster holding the operator's kubeconfig. EITL's own Pod has no
-  Kubernetes authority and never runs it (decision 35).
+  Kubernetes authority and never runs it.
 - **Provision once.** Run `blacksand k8s setup --receipts DIR` once on that runner, on a
   durable local disk, and give the executor the same `DIR`.
 - **One runner and one receipts root per cluster.** The receipts root is the only
@@ -324,7 +378,7 @@ steps need); `BlacksandExecutor` uses it when a request names no image.
   `unknown`.
 - **Nothing says a claimed run has stopped.** A paused `k8s run` can resume after its
   deadline and only then create its Sandbox, and the runner can't fence it, so a claimed
-  attempt with no record stays `unknown`. Only decision 41's containment lets successors
+  attempt with no record stays `unknown`. Only containment with a matching sealed no-egress claim lets successors
   proceed past it.
 
 ### Step 5: sessions and the session assistant (`sessions.py`, `assistant.py`, the register)
@@ -360,7 +414,7 @@ ruling, not a parallel path.
 | The engineering gate | `EvidenceGate` with `engineering`: the run's checks are of exactly that base and of exactly this patch on it (the patch digests the candidate check applied, not what the run says), the check and every invariant pass, nothing required regresses or is undecided on any non-stale golden case, nothing behind the run is started or unknown, and it hasn't expired. It shares the release full run's resolution of arms and its verdict. |
 | Arms bound to their receipts | Every gate that reads arms (a ruling's evaluation, a release's full run, an engineering run) reads them through one resolver, `bound_arm`, never through their summaries: each operation an arm names was submitted through a recorded effect whose request names the arm's check and kind (baseline or dry run; a candidate's check is this comparison's own, and a reused baseline's is the passing check it really ran, which must be the same execution, and the baseline compatible as documented: its true cases, grader, answer key and this comparison's policy) and ran exactly the attempts that request planned; the arm's reference, attempts and source effects are exactly what those operations and submissions give; each operation is graded exactly once, from its own execution evidence. `record_arm` applies the same check when an arm is recorded. So the reference's executions relabelled as the candidate's (or main's as the head's) prove nothing about the candidate. |
 | Moved outcomes | Derived by the register from the run's own arms, bound to their receipts, never supplied, over the base's governed plan and every case either arm attempted (never an arm's own case list): a case moved if, for any graded field, the share of its counted attempts giving each value differs between the arms (exactly: 4 in 5 and 1 in 5 is a move even though both arms saw both values; 3 of 3 and 1 of 1 is not), or either arm has nothing to show. One wrong answer turning into another moves it too. Each moved case is one manifest (`engineering_moves`) holding each arm's counts per value. The lead's list covers what the arms attempted; queuing, building and merging also count every planned case, so a planned case the run never ran is a move nobody can sign off. |
-| The lead's sign-off | `sign_off_move(run, case, move_id=...)`: the expert lead, on the manifest they saw, one case per signature, once, and never on a patch they opened (a lead who is also an engineer). A trigger holds the shape for any writer: a single-case move manifest, the lead capacity, not the opener. **A decision row is a record, not an authority:** every consumer (queue, build, merge) counts a sign-off only through the verifier (decision 42, above): signed through the signing boundary, by that canonical person holding `expert_lead` in the profile, not the opener, approving in the lead's capacity. A row written by hand for someone else counts for nothing and blocks nobody; only a valid sign-off makes another one "twice". |
+| The lead's sign-off | `sign_off_move(run, case, move_id=...)`: the expert lead, on the manifest they saw, one case per signature, once, and never on a patch they opened (a lead who is also an engineer). A trigger holds the shape for any writer: a single-case move manifest, the lead capacity, not the opener. **A decision row is a record, not an authority:** every consumer (queue, build, merge) counts a sign-off only through the verifier (described above): signed through the signing boundary, by that canonical person holding `expert_lead` in the profile, not the opener, approving in the lead's capacity. A row written by hand for someone else counts for nothing and blocks nobody; only a valid sign-off makes another one "twice". |
 | Queue, build, drop, merge | `queue_engineering_patch(patch, run_id=...)`, by engineering, a signed decision: the run must be of this patch on the release base now, pass the engineering gate, and every moved case must be signed off. Queued, it stacks in approval order (its queue time) and enters the candidate as its own commit, which must be exactly the tree its run ran (the register derives the commit's tree and compares). The build and the merge each ask the gate and every sign-off again, so a patch queued around the command (by hand in the database, say) is skipped and listed, and a candidate holding one whose evidence has gone stale doesn't merge. A drop takes it out (and everything above it); it reads `withdrawn` until engineering queues it again with a run on the new base. A shipped patch reverts by commit, like a ruling: the revert undoes exactly what its commit changed against main as it is now, a three-way merge per file that keeps every later change and refuses (`revert_conflict`) when a later change touched the same lines. The PR lists each patch with its opener, its run and how many moved cases the lead signed off. |
 
 **Triage artifacts other than rulings.** A session whose triage resolved to an answer key
@@ -403,7 +457,7 @@ under the same `exclude-newer` gate); the core never imports it, which a test pr
 | Logs | The route name and status only. Uvicorn's access log is off (it would write the callback's authorization code); an unexpected failure is logged and shown as an opaque reference, never its text. Every response carries its `Content-Type`, `Content-Security-Policy: default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`, `nosniff`, `no-referrer`, `no-store` and `DENY`; pages have no script and no inline style, and every value is escaped. |
 
 Run it with `python -m eitl.web --config web.toml --register module:open_register`
-(`open_register(identities, signing)` builds the deployment's Register over the adapter
+(`open_register(identities, signing, seals)` builds the deployment's Register over the adapter
 and the attestations it is given). The service file names the public origin, the
 providers (issuer, client id, client-secret file, groups claim and claim values, the
 provider's values for each level, trusted extra audiences), and the people file.
@@ -509,21 +563,16 @@ noted below.
     put text in front of the lead that no author had approved. Its content digest is
     recorded with the dispute, and the full text stays in the reviser's session.
   - A third round is refused.
-- **Signatures are attributable approval records, not cryptographic signatures.**
-  - A signature records signer person, verified roles, capacity, subject id, decision,
-    timestamp and a single-use request id. That is exactly what the spec says a
-    signature records. Identity is proven by the identity adapter.
-  - Records are kept in insert-only storage that binds each one to the current subject
-    and state, and an expert's decision can't move a ruling without its record.
-  - *Trade-off:* this relies on the integrity of the host and database, and on the
-    adapter's authentication. Since decision 42, a row counts only if the verifier finds
-    the signing boundary's record for it and its person holding the role (now, or for a
-    sign-in adapter as checked at signing); someone who can write the file can still insert
-    a row, with such a record, naming a person who does, until the register's seal (a MAC,
-    key outside the database) lands as its own block.
-  - Add detached signatures (SSH or Sigstore) over the subject id when approvals must
-    survive an untrusted store or cross a trust boundary. They'd complement the storage
-    rules, not replace them.
+- **Signatures are attributable approval records, not public-key signatures.**
+  - Authentication proves the acting person; the register's HMAC receipt binds the
+    verified decision and authority to exactly what they approved. Rows without a
+    valid receipt never count, even if they name a real lead or copy a real sign-in.
+  - The key lives outside SQLite. Verification relies on the service, configured
+    verification keys and identity mapping, with local role revocation as described
+    above. Database shape/append-only triggers complement that receipt.
+  - Detached SSH or Sigstore signatures over the subject id would be needed for
+    independent verification across an untrusted service boundary; the HMAC is a
+    service approval receipt and does not provide that property.
 - **Display-only formatting.** Whitespace in the statement and the order of values in
   a scope dimension are normalised before storage. They don't create a version or a
   new subject. Every other change does.

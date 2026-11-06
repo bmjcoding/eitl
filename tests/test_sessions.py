@@ -8,6 +8,8 @@ import sqlite3
 
 import pytest
 
+from eitl.seals import DEVELOPMENT_SEAL
+
 from eitl.canonical import canonical_json, digest, digest_bytes
 from eitl.identity import DEVELOPMENT_SIGNING
 from eitl.register import Refused
@@ -665,7 +667,7 @@ def test_routing_rows_written_before_registration_are_never_trusted(tmp_path, ro
     from eitl.register import Register
     from helpers import IDENTITIES, SwitchGate
     with pytest.raises(Refused, match="triage routes"):  # and so does every open, before anything else
-        Register(path, identities=IDENTITIES, signing=DEVELOPMENT_SIGNING, gates=SwitchGate())
+        Register(path, identities=IDENTITIES, signing=DEVELOPMENT_SIGNING, seals=DEVELOPMENT_SEAL, development=True, gates=SwitchGate())
 
 
 def test_a_poisoned_route_backs_no_yes_and_no_ruling(tmp_path):

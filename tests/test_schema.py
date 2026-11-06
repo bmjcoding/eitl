@@ -3,6 +3,8 @@
 import pytest
 
 from eitl import lifecycle
+from eitl.seals import DEVELOPMENT_SEAL
+
 from eitl.canonical import canonical_json, digest
 from eitl.gates import NoEvidence
 from eitl.identity import DEVELOPMENT_SIGNING
@@ -70,7 +72,7 @@ def test_readiness_enforces_profile_allowlist_scope_confirmation_and_dry_run(cha
 
 
 def test_with_no_evidence_source_nothing_leaves_draft():
-    reg = Register(":memory:", identities=IDENTITIES, signing=DEVELOPMENT_SIGNING, gates=NoEvidence(), plugins=PLUGINS)
+    reg = Register(":memory:", identities=IDENTITIES, signing=DEVELOPMENT_SIGNING, seals=DEVELOPMENT_SEAL, development=True, gates=NoEvidence(), plugins=PLUGINS)
     reg.add_profile(PROFILE, passing_report(PROFILE))
     ruling = create(reg, content())
     with pytest.raises(Refused, match="undecided"):
@@ -82,7 +84,7 @@ def test_a_register_refuses_to_open_under_a_different_lifecycle(tmp_path):
     new_register(path).close()
     altered = lifecycle.parse("draft:\n  proposed: anyone says so\nproposed: terminal\n")
     with pytest.raises(lifecycle.LifecycleError):
-        Register(path, identities=IDENTITIES, signing=DEVELOPMENT_SIGNING, gates=NoEvidence(), lifecycle=altered)
+        Register(path, identities=IDENTITIES, signing=DEVELOPMENT_SIGNING, seals=DEVELOPMENT_SEAL, development=True, gates=NoEvidence(), lifecycle=altered)
 
 
 def test_profile_versions_are_immutable(reg):

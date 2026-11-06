@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from eitl import conformance, golden
+from eitl.seals import DEVELOPMENT_SEAL
+
 from eitl.canonical import digest_bytes
 from eitl.effects import effect_key, perform
 from eitl.evaluation import (
@@ -152,7 +154,7 @@ def make_world(root: Path, *, stale=(), seed=None, gate=None, members=GOLDEN, ad
     target = small_target(root, stale=stale, members=members, old_stamps=old_stamps, min_cases=min_cases,
                           tripwire_pct=tripwire_pct)
     register = Register(root / "register.sqlite3", identities=IDENTITIES,
-                        signing=DEVELOPMENT_SIGNING, gates=gate or EvidenceGate(),
+                        signing=DEVELOPMENT_SIGNING, seals=DEVELOPMENT_SEAL, development=True, gates=gate or EvidenceGate(),
                         plugins={"refunds": lambda: world.plugin()})
     world = World(root, target, register, seed)
     with closing(world.plugin()) as plugin:

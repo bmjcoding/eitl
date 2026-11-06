@@ -423,6 +423,8 @@ def test_the_service_refuses_a_register_that_signs_some_other_way(tmp_path):
 
     from eitl.identity import DEVELOPMENT_SIGNING
     from eitl.register import Register
+    from test_signing_identity import TEST_SEALS
+    from eitl.seals import DEVELOPMENT_SEAL
     from web_support import PEOPLE, SERVICE
 
     from eitl.web.app import App
@@ -430,9 +432,11 @@ def test_the_service_refuses_a_register_that_signs_some_other_way(tmp_path):
     from fake_idp import SECRET
 
     def started(signing, development):
-        config = parse(SERVICE | ({"development": True} if development else {}), PEOPLE, secrets={"corp": SECRET})
-        app = App(config, lambda identities, _: Register(
-            tmp_path / "r.sqlite3", identities=identities, signing=signing(_), gates=None), http=None)
+        local = signing(None) is DEVELOPMENT_SIGNING
+        config = parse(SERVICE | ({"development": True} if development else {}), PEOPLE, secrets={"corp": SECRET},
+                       seals=DEVELOPMENT_SEAL if local else TEST_SEALS)
+        app = App(config, lambda identities, _, seals: Register(
+            tmp_path / "r.sqlite3", identities=identities, signing=signing(_), seals=seals, development=local, gates=None), http=None)
         sent = []
 
         async def run():

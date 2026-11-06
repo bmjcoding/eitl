@@ -6,6 +6,8 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from eitl.seals import DEVELOPMENT_SEAL
+
 from eitl.canonical import digest, digest_bytes
 from eitl.conformance import ConformanceReport
 from eitl.evidence import record, value_report
@@ -227,7 +229,7 @@ def content(statement="Refunds over the regional cap route to manual review.", *
 
 
 def new_register(path=":memory:", gate=None, profile=PROFILE) -> Register:
-    reg = Register(path, identities=IDENTITIES, signing=DEVELOPMENT_SIGNING, gates=gate or SwitchGate(),
+    reg = Register(path, identities=IDENTITIES, signing=DEVELOPMENT_SIGNING, seals=DEVELOPMENT_SEAL, development=True, gates=gate or SwitchGate(),
                    clock=Clock(), shipping=FakeShipping(), plugins=PLUGINS)
     reg.add_profile(profile, passing_report(profile))
     reg.add_profile(OTHER, passing_report(OTHER))

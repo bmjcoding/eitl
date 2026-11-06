@@ -253,6 +253,14 @@ def test_a_model_swap_that_moves_outcomes_never_ships_without_the_lead_seeing_ea
     # Queued by hand, as engineering would, without the lead: the build leaves it out.
     reg._db.execute("INSERT INTO decisions (request_id, kind, ref, person, capacity, decision, reason, at) "
                     "VALUES ('forged', 'engineering_queue', ?, 'eng', 'engineer', 'queue', '', 'now')", (run_id,))
+    # The unsealed insert above no longer queues anything. To keep exercising the
+    # build's independent gate, this trusted fixture stamps the queued state while
+    # deliberately bypassing the command's gate (never a public signing path).
+    queued = reg._decision_rows(kind="engineering_queue", ref=run_id)[-1]
+    queued.update(seq=reg._next_seq("decisions"), request_id=rid(), roles=["engineer"],
+                  authentication={"policy": "development"}, profile={"name": "refunds", "version": 1},
+                  intent="independent-build-gate")
+    reg._insert_receipt("decisions", reg._stamp(queued))
     assert reg.engineering_patch(patch_id)["status"] == "queued"
     rc = build(reg)
     assert rc.included == () and rc.skipped == ((patch_id, "1 moved case(s) await the expert lead: case_9a1d"),)

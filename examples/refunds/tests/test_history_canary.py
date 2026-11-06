@@ -30,6 +30,7 @@ from eitl.durable.workflows import ApprovalRequest  # noqa: E402
 from eitl.effects import NAME, EffectFailed  # noqa: E402
 from eitl.ledger import Ledger  # noqa: E402
 from eitl.plugin import PluginRefused  # noqa: E402
+from eitl.seals import SealKeys  # noqa: E402
 from flow import RULING_RULES, create_ruling, make_world  # noqa: E402
 from refunds.harness import RefundsHarness  # noqa: E402
 from refunds.plugin import RefundsPlugin  # noqa: E402
@@ -109,12 +110,14 @@ def test_no_canary_reaches_temporal_history_or_the_register_on_any_path(tmp_path
         full = harness_plugin.get_full_case(case_id, token=token, actor="ana")
         assert all(c.lower() in str(full[f]).lower() for f, c in fields.items())
     harness_plugin.close()
-    canaries = [c for fields in planted.values() for c in fields.values()] + [CANARY]
+    seal_key = ("SEAL-KEY-CANARY-" + secrets.token_hex(16)).encode()
+    canaries = [c for fields in planted.values() for c in fields.values()] + [CANARY, seal_key.decode()]
     triggering = sorted(planted)[0]
 
     patches = world.patches(RULING_RULES)
     receiver = CanaryReceiver(tmp_path / "payments.sqlite3", receipts=False)
-    activities = Activities(world.root / "register.sqlite3", world.plugin, targets=[receiver])
+    activities = Activities(world.root / "register.sqlite3", world.plugin, targets=[receiver],
+                            seals=SealKeys("canary", {"canary": seal_key}))
     histories, outcomes, ids = {}, {}, {}
     path = world.root / "register.sqlite3"
 

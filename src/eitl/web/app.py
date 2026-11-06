@@ -41,6 +41,7 @@ from ..canonical import digest
 from ..identity import DEVELOPMENT_SIGNING, EXPERTS, roles_from, signing_intent
 from ..ledger import LedgerRefused
 from ..register import Refused
+from ..seals import DEVELOPMENT_SEAL
 from . import html as H
 from .auth import Acting, Attestations, Busy, Session, Sessions, WebIdentities, acting
 from .config import Config
@@ -167,7 +168,7 @@ def _jsonable(value):
 class App:
     def __init__(self, config: Config, open_register, *, http: HttpClient | None = None, clock=None,
                  monotonic=None, assistant=None, max_pending: int = MAX_PENDING):
-        """`open_register(identities, signing)` builds the deployment's Register
+        """`open_register(identities, signing, seals)` builds the deployment's Register
         over this service's identity adapter and attestations."""
         self.config, self.clock = config, clock or time.time
         http = http or UrllibClient()
@@ -184,12 +185,16 @@ class App:
     @property
     def register(self):
         if self._register is None:  # opened on the request thread, which keeps it
-            register = self._open_register(self.identities, self.attestations)
-            if register.signing_policy is not self.attestations and not (
-                    register.signing_policy is DEVELOPMENT_SIGNING and self.config.development):
+            register = self._open_register(self.identities, self.attestations, self.config.seals)
+            keys_match = self.config.seals is not None and register.seal_keys is self.config.seals
+            signed_in = register.signing_policy is self.attestations and register.seal_keys is not DEVELOPMENT_SEAL
+            development = (self.config.development and register.development
+                           and register.signing_policy is DEVELOPMENT_SIGNING
+                           and register.seal_keys is DEVELOPMENT_SEAL)
+            if not keys_match or not (signed_in or development):
                 register.close()
-                raise RuntimeError("the register must sign with this service's attestations "
-                                   "(development signing needs `development = true` in the service file)")
+                raise RuntimeError("the register must use this service's attestations and configured seal keys "
+                                   "(development signing and seals need explicit development configuration)")
             self._register = register
         return self._register
 
@@ -677,7 +682,7 @@ def ruling(app: App, req: Request, ruling_id: str):
     gate = NEXT_GATE.get(r.state)
     result = reg.gate_result(ruling_id, gate) if gate else None
     evidence = {"gate": gate, "decision": str(result.decision), "reasons": list(result.reasons)} if result else None
-    signatures = [{k: getattr(sig, k) for k in ("signer", "capacity", "decision", "reason", "at", "authentication")}
+    signatures = [{k: getattr(sig, k) for k in ("signer", "capacity", "decision", "reason", "at", "authentication", "verified")}
                   for sig in r.signatures]
     data = {"ruling": r.document(), "subject_id": subject.id, "manifest": subject.manifest, "evidence": evidence,
             "signatures": signatures, "decisions": reg.decisions_on(subject.id),
@@ -702,7 +707,7 @@ def ruling(app: App, req: Request, ruling_id: str):
                     [(x["signer"], x["capacity"], x["decision"], x["reason"], x["at"],
                       "" if not x["authentication"] else
                       f"acr {x['authentication'].get('acr')} at {x['authentication'].get('auth_time')}")
-                     for x in signatures]),
+                     for x in signatures if x["verified"]]),
             H.h("h2", "Act on this subject"), forms or H.h("p", "Nothing for you to do here."),
             H.h("h2", "Subject manifest"), H.h("p", "Subject ", H.h("code", subject.id)), H.pretty(subject.manifest)]
     return View(f"Ruling {ruling_id}", data, body)

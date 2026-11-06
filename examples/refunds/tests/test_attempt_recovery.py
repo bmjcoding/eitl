@@ -7,7 +7,7 @@ dispatcher stores the original result; later, it is a late result appended to
 an attempt that is already unknown and never counts. run() is called only for
 a completed receipt, so recovery never launches anything. An unknown attempt
 whose claim is the recorded request, made with no egress, is contained
-(decision 41): it never counts, but stops blocking successors.
+Containment means it never counts, but stops blocking successors.
 
 The executor here drives the stand-in Blacksand CLI (tests/blacksand_fixtures);
 its records are fixture data for the plumbing, not isolation evidence.
@@ -262,7 +262,7 @@ def test_a_lost_result_on_the_local_executor_stays_unknown_and_blocking(make_plu
     assert plugin.describe()["executor"]["per_run_isolation"] is False
 
 
-# -- decision 41: contained only for a matching claim with no egress -----------------
+# -- matching sealed no-egress claim: contained only for a matching claim with no egress -----------------
 
 def test_a_lost_attempt_with_no_egress_and_a_matching_claim_is_contained(lab, make_plugin):
     plugin = make_plugin(executor=lab.executor(), execution=FAKE_EXECUTION)

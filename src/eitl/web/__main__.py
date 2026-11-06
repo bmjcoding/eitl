@@ -2,9 +2,9 @@
 
     python -m eitl.web --config web.toml --register package.module:open_register
 
-`open_register(identities, signing)` is the deployment's: it returns the Register
+`open_register(identities, signing, seals)` is the deployment's: it returns the Register
 (with its gates, plugins and source control) built over the identity adapter and
-the signing policy (the service's sign-in attestations) it is given. `--assistant package.module:make` optionally names a function returning
+the signing policy (the service's sign-in attestations) and external seal keys it is given. `--assistant package.module:make` optionally names a function returning
 the session assistant. Uvicorn's access log stays off: it would write each
 request's query string, and the sign-in callback's holds the authorization code.
 Uvicorn's loggers are left to the process's logging configuration.
@@ -28,7 +28,7 @@ def _named(spec: str):
 def build(argv=None) -> tuple[App, argparse.Namespace]:
     parser = argparse.ArgumentParser(prog="python -m eitl.web")
     parser.add_argument("--config", required=True)
-    parser.add_argument("--register", required=True, help="module:function(identities, signing) -> Register")
+    parser.add_argument("--register", required=True, help="module:function(identities, signing, seals) -> Register")
     parser.add_argument("--assistant", help="module:function() -> Assistant")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8443)

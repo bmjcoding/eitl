@@ -17,7 +17,7 @@ result is lost, the executor's receipt is read back with exactly that request:
 the dispatcher stores the original result; anyone later appends it as a late
 result to an attempt that is already unknown, which never counts. An unknown
 attempt whose claim is that recorded request, made with no egress, is marked
-contained (decision 41): it still never counts, but no longer holds back
+contained: it still never counts, but no longer holds back
 successor work.
 """
 
@@ -771,7 +771,7 @@ class RefundsPlugin:
             return status, None
 
     def _contained(self, status, recorded: RunRequest | None) -> dict | None:
-        """Decision 41: the key's claim is exactly the recorded request, and that
+        """the key's claim is exactly the recorded request, and that
         request granted no egress. Anything it can't show is None (blocking)."""
         if status is None or recorded is None or status.request_sha256 is None:
             return None

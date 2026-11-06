@@ -217,7 +217,7 @@ def settle_unsent(ledger: Ledger, parent: str) -> None:
 def reconcile_attempts(ledger: Ledger, parent: str, operation: dict) -> None:
     """Bring each child intent up to date with the plugin's attempt receipts. An
     unknown attempt may also carry `contained` (its claim was the recorded request,
-    with no egress: decision 41) and `late` (a result read back after it became
+    with no egress: matching sealed no-egress claim) and `late` (a result read back after it became
     unknown, which resolves it but never counts)."""
     for attempt in operation["attempts"]:
         occurrence = attempt_occurrence(attempt["case_id"], attempt["repeat"])

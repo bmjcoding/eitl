@@ -1,10 +1,9 @@
-"""Decision 42 at the register: an approval counts only if the one verifier
+"""Approval receipts at the register: an approval counts only if the one verifier
 (Register._verify) says so: the person, resolved through the identity adapter,
 holds the capacity's role in the profile; the capacity and decision are the
 kind's; the author is the subject's; a validator is someone else; each person and
 capacity counts once. Only counted rows take a slot, so a row written by hand
-never keeps a real signer out. (The seal that also refuses a hand-written row
-naming someone who holds the role is its own block: Register._sealed.)"""
+never keeps a real signer out. A keyed seal also refuses rows naming a legitimate role holder."""
 
 import pytest
 
@@ -59,10 +58,17 @@ def test_the_verifier_alone_decides_what_counts(reg):
     validator, nor as a lead approving it; an author row is only the subject's
     author; a person and a capacity count once; a reject is not an approval."""
     def rows(*specs):  # each as the signing boundary records it on this (development) register
-        return [{"person": p, "capacity": c, "decision": d, "at": "now", "authentication": {"policy": "development"}}
+        return [reg._stamp({"person": p, "capacity": c, "decision": d, "at": "now",
+                            "authentication": {"policy": "development"}, "roles": sorted(IDENTITIES.resolve(p, "refunds").roles),
+                            "kind": current_kind, "ref": "ref", "profile": {"name": "refunds", "version": 1}})
                 for p, c, d in specs]
-    verify = lambda kind, *specs: [(r["person"], r["capacity"]) for r in reg._verify(  # noqa: E731
-        kind, "ref", "refunds", rows(*specs), author="ana")]
+    def verified(kind, *specs):
+        nonlocal current_kind
+        current_kind = kind
+        return [(r["person"], r["capacity"]) for r in reg._verify(
+            kind, "ref", "refunds", rows(*specs), author="ana")]
+    current_kind = None
+    verify = verified
     assert verify("ruling", ("ana", "validator", "approve"), ("lee", "lead", "approve")) == [("lee", "lead")]
     assert verify("ruling", ("lea", "lead", "approve"), ("ana", "lead", "approve")) == [("lea", "lead")]
     assert verify("ruling", ("ben", "author", "approve"), ("ana", "author", "approve")) == [("ana", "author")]

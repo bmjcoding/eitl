@@ -23,6 +23,8 @@ import threading  # noqa: E402
 from temporalio import activity  # noqa: E402
 
 from durable_support import keep_history, local_env, running  # noqa: E402
+from eitl.seals import DEVELOPMENT_SEAL
+
 from eitl.deploy import CoordinatorDeploy  # noqa: E402
 from eitl.durable.activities import Activities  # noqa: E402
 from eitl.durable.worker import (  # noqa: E402
@@ -70,7 +72,7 @@ def boring(history: str, world) -> list[str]:
 def activities(shop, client, queue):
     return Activities(shop.world.root / "register.sqlite3", shop.world.plugin, identities=IDENTITIES,
                       gates=EvidenceGate(), repo=shop.repo, coordinator=shop.coordinator, client=client,
-                      task_queue=queue, signing=DEVELOPMENT_SIGNING)  # as the world's register signs
+                      task_queue=queue, signing=DEVELOPMENT_SIGNING, seals=DEVELOPMENT_SEAL, development=True)  # as the world's register signs
 
 
 async def finished(client, workflow_id, seconds=60, *, only_prefix=False):
@@ -268,7 +270,7 @@ def test_a_delayed_branch_move_never_restores_a_dropped_commit(tmp_path):
             client, queue = env.client, f"q-{uuid.uuid4()}"
             acts = PausedMove(world.root / "register.sqlite3", world.plugin, identities=IDENTITIES,
                               gates=EvidenceGate(), repo=shop.repo, coordinator=shop.coordinator,
-                              signing=DEVELOPMENT_SIGNING)
+                              signing=DEVELOPMENT_SIGNING, seals=DEVELOPMENT_SEAL, development=True)
             async with running(client, acts, queue=queue):
                 handle = await start_release_candidate(client, world.root / "register.sqlite3",
                                                        ReleaseRequest("refunds", 1, "2026-W45"), task_queue=queue)
@@ -310,7 +312,7 @@ def test_a_lost_expedite_completion_is_retried_from_its_receipt(tmp_path):
             client, queue = env.client, f"q-{uuid.uuid4()}"
             acts = LostComplete(world.root / "register.sqlite3", world.plugin, identities=IDENTITIES,
                                 gates=EvidenceGate(), repo=shop.repo, coordinator=shop.coordinator,
-                                signing=DEVELOPMENT_SIGNING)
+                                signing=DEVELOPMENT_SIGNING, seals=DEVELOPMENT_SEAL, development=True)
             async with running(client, acts, queue=queue):
                 handle = await start_expedite(client, world.root / "register.sqlite3", request, task_queue=queue)
                 return await handle.result()

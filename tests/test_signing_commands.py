@@ -16,12 +16,13 @@ from dataclasses import replace
 import pytest
 from helpers import PROFILE, drive, new_register, rid
 from test_engineering_patches import opened, ran
-from test_signing_identity import Issued, SignedIn, attest
+from test_signing_identity import TEST_SEALS, Issued, SignedIn, attest
 from test_triage_artifacts import KEY, confirmed, corrected, raw_record
 
 from eitl.evidence import record
 from eitl.identity import DEVELOPMENT_SIGNING, Identity, UnknownIdentity, signing_intent
 from eitl.register import Refused
+from eitl.seals import DEVELOPMENT_SEAL
 
 SUBS = {"ana": "sub-ana", "ben": "sub-ben", "lee": "sub-lee", "eng": "sub-eng"}
 
@@ -126,10 +127,10 @@ def test_a_row_counts_only_with_the_record_the_boundary_kept(reg):
     adapter, policy = signed_in(reg)
     assert not reg.tripwire_cleared(subject)  # neither was signed here
     adapter.attestation = None
-    reg._signing_policy = DEVELOPMENT_SIGNING
+    reg._signing_policy, reg._seals = DEVELOPMENT_SIGNING, DEVELOPMENT_SEAL
     reg.clear_tripwire(ruling_id, subject_id=subject, actor="lee", reason="looked", request_id=rid())
     assert reg.tripwire_cleared(subject)  # the development policy's own record, on its register
-    reg._signing_policy = policy
+    reg._signing_policy, reg._seals = policy, TEST_SEALS
     assert not reg.tripwire_cleared(subject)  # but not on one that signs with sign-ins
     bound(adapter, policy, "lee", "clear_tripwire", ruling_id=ruling_id, subject_id=subject, reason="looked")
     reg.clear_tripwire(ruling_id, subject_id=subject, actor="lee", reason="looked", request_id=rid())
@@ -169,7 +170,7 @@ def test_a_sign_in_adapter_counts_the_lead_by_the_roles_their_sign_in_was_checke
         run_id = ran(reg, patch_id)
         moves = reg.engineering_moves(run_id)
         adapter, policy = OnlyActing(), Issued()
-        reg._identities, reg._signing_policy = adapter, policy
+        reg._identities, reg._signing_policy, reg._seals = adapter, policy, TEST_SEALS
         adapter.acting = "lee"
         for move in moves:
             bound(adapter, policy, "lee", "sign_off_move", run_id=run_id, case_id=move["case_id"], move_id=move["id"])
