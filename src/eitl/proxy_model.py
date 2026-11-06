@@ -5,7 +5,9 @@ No provider state, SDK, automatic tool execution or provider/model fallback.
 """
 
 import time
+import threading
 
+from .io_work import Budget, budget
 from .providers import ModelResponse
 from .remote_contract import SHORT, TEXT, obj, seq, validate
 from .service_client import Operation, ServiceError, json_bytes, json_value
@@ -18,6 +20,16 @@ class ResponsesProvider:
         self.client, self.models, self.operation = client, frozenset(models), operation
         if not self.models or client.operations.get(operation) != Operation("POST", "/openai/v1/responses"):
             raise ValueError("explicit Responses grant required")
+
+    def complete_bounded(self, request, *, budget_s, cancelled=None):
+        """The synchronous assistant's finite adapter seam, without giving its
+        pure tool loop any socket/thread/transport imports.
+        """
+        with budget(Budget(time.monotonic() + budget_s, cancelled or threading.Event())):
+            result = self.complete(request)
+            from .io_work import limits
+            limits()
+            return result
 
     def complete(self, request):
         if request.model not in self.models or type(request.max_output_tokens) is not int or not 1 <= request.max_output_tokens <= 32768:

@@ -67,11 +67,28 @@ class Unfit(Exception):
 class Assistant:
     def __init__(self, provider: ModelProvider, model: str, *, max_steps: int = 8, deadline: float = DEADLINE,
                  clock=time.monotonic):
-        self.provider, self.model, self.max_steps = provider, model, max_steps
+        self.provider, self.model, self.max_steps = provider, model, min(8, max_steps)
         self.deadline, self.clock = deadline, clock
 
-    def reply(self, register, session_id: str, *, actor: str) -> list[dict]:
+    def reply(self, register, session_id: str, *, actor: str, cancelled=None) -> list[dict]:
         """Answer the latest turn of the actor's session. Returns the turns added."""
+        until = time.monotonic() + min(60, self.deadline)
+        steps = self.reply_steps(register, session_id, actor=actor)
+        answer = None
+        while True:
+            try:
+                request = steps.send(answer)
+            except StopIteration as done:
+                return done.value
+            bounded = getattr(self.provider, "complete_bounded", None)
+            answer = (bounded(request, budget_s=until - time.monotonic(), cancelled=cancelled) if bounded
+                      else self.provider.complete(request))
+
+    def reply_steps(self, register, session_id: str, *, actor: str):
+        """Prepare model work on the register owner; accept its result only after
+        the caller has freshly revalidated the browser/session and turn.
+        Tools and transcript writes stay here, never on the I/O worker.
+        """
         added, calls, ends = [], 0, self.clock() + self.deadline
 
         def add(n, role, kind, body):  # keyed by the turn it takes: a retry is the same request
@@ -100,9 +117,9 @@ class Assistant:
                 return added
             if omitted:
                 n = add(n, "platform", "context", {"omitted": omitted})
-            response = self.provider.complete(ModelRequest(
+            response = yield ModelRequest(
                 model=self.model, system=system, prompt="", tools=SPECS, metadata={"session": session_id},
-                messages=messages))
+                messages=messages)
             if not response.tool_calls:
                 said, statement = _answer(response.text)
                 try:

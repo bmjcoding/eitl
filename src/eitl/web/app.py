@@ -18,19 +18,22 @@ one register command, which consumes the attestation. A new or cancelled intent
 ends the old one's flows and attestation; a form or callback for any other
 intent is refused.
 
-Requests run one at a time on one thread, which owns the register's SQLite
-connection and the in-memory sessions; nothing here is shared across threads.
-At most `max_pending` requests wait for it; more are turned away at once. Logs
+Preparation and commit run on one thread owning SQLite and auth/session state.
+Only finite immutable I/O work leaves it, through web.work; each resumption
+revalidates the live identity, request and register revision. Admission includes
+body reception; logout has reserved capacity. Commands run once, without waits. Logs
 name the route and status only: never a path's query, a token or a value.
 """
 
 import asyncio
-import contextvars
 import hmac
 import json
 import logging
 import re
 import secrets
+import sqlite3
+import inspect
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
@@ -40,10 +43,14 @@ from urllib.parse import parse_qsl
 from ..canonical import digest
 from ..identity import DEVELOPMENT_SIGNING, EXPERTS, roles_from, signing_intent
 from ..ledger import LedgerRefused
+from ..io_work import Budget, Call, Observations
+from ..service_client import ServiceError
+from .work import Guard, ModelCall, prepare, preview
 from ..register import Refused
+from ..plugin import PluginRefused
 from ..seals import DEVELOPMENT_SEAL
 from . import html as H
-from .auth import Acting, Attestations, Busy, Session, Sessions, WebIdentities, acting
+from .auth import Acting, Attestations, Busy, ReplayStore, Session, Sessions, WebIdentities, acting
 from .config import Config
 from .oidc import Client, HttpClient, OidcError, ProxyRPClient, UrllibClient, pkce
 
@@ -51,9 +58,14 @@ log = logging.getLogger("eitl.web")
 SESSION_COOKIE = "__Host-eitl"
 FLOW_COOKIE = "__Host-eitl-flow"
 MAX_BODY = 256 * 1024
+BODY_SECONDS = 5.0
+REQUEST_SECONDS = 60.0
+IO_WORKERS = 4
+CONTROL_PENDING = 8
 MAX_PENDING = 64  # requests waiting for the request thread
 SIGNATURES = ("sign", "clear_tripwire", "decide_invariant", "review_release", "propose_golden_change",
-              "sign_golden_change")
+              "sign_golden_change", "record_tolerance", "file_engineering_ticket", "correct_answer_key",
+              "validate_correction", "sign_off_move", "adjudicate", "sign_revision")
 CSP = "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 SECURITY_HEADERS = (
     ("content-security-policy", CSP),
@@ -182,9 +194,19 @@ class App:
         self.max_pending, self._pending = max_pending, 0
         self._open_register, self._register = open_register, None
         self._pool = ThreadPoolExecutor(1, thread_name_prefix="eitl-web")
+        self._io_pool = ThreadPoolExecutor(IO_WORKERS, thread_name_prefix="eitl-io")
+        self._control_pool = ThreadPoolExecutor(1, thread_name_prefix="eitl-logout")
+        self._io_slots = threading.BoundedSemaphore(IO_WORKERS)
+        self._control_slot = threading.BoundedSemaphore(1)
+        self._jobs, self._flights, self._job_lock = {}, {}, threading.Lock()
+        self._tickets = {}
+        self._control_pending = 0
+        self._stopping = False
 
     @property
     def register(self):
+        if self._stopping and self._register is None:
+            raise RuntimeError("the web owner is stopped")
         if self._register is None:  # opened on the request thread, which keeps it
             register = self._open_register(self.identities, self.attestations, self.config.seals)
             keys_match = self.config.seals is not None and register.seal_keys is self.config.seals
@@ -218,44 +240,179 @@ class App:
                     return
         if scope["type"] != "http":
             return
-        body = b""
-        while True:
-            message = await receive()
-            if message["type"] == "http.disconnect":
-                return
-            body += message.get("body", b"")
-            if len(body) > MAX_BODY:
-                body = None
-                break
-            if not message.get("more_body"):
-                break
-        if self._pending >= self.max_pending:  # turned away now rather than queued without bound
+        # Admission precedes body reception. Control callbacks have their own small
+        # reserve; neither a slow body nor saturated model I/O can take it away.
+        control = bool(re.fullmatch(r"/(?:api/)?auth/backchannel/[^/]+", scope["path"]))
+        count = self._control_pending if control else self._pending
+        maximum = CONTROL_PENDING if control else self.max_pending
+        response = None
+        if self._stopping or count >= maximum:
             response = self._finish(Response(503, b"busy", "text/plain; charset=utf-8"))
         else:
-            self._pending += 1
+            if control:
+                self._control_pending += 1
+            else:
+                self._pending += 1
+            cancellation = threading.Event()
+            deadline = time.monotonic() + REQUEST_SECONDS
             try:
-                context = contextvars.copy_context()
-                response = await asyncio.get_running_loop().run_in_executor(
-                    self._pool, context.run, self.handle, scope, body)
+                headers = scope.get("headers", ())
+                if len(headers) > 100 or sum(len(k) + len(v) for k, v in headers) > 16384 or (
+                        len(scope.get("query_string", b"")) > 16384 or len(scope["path"]) > 4096):
+                    raise HttpError(431, "headers", "request headers are too large")
+                body = bytearray()
+                async with asyncio.timeout(BODY_SECONDS):
+                    while True:
+                        message = await receive()
+                        if message["type"] == "http.disconnect":
+                            return
+                        body.extend(message.get("body", b""))
+                        if len(body) > MAX_BODY:
+                            body = None
+                            break
+                        if not message.get("more_body"):
+                            break
+                if scope.get("asgi"):
+                    async def disconnected():
+                        while (await receive())["type"] != "http.disconnect":
+                            pass
+                    monitor = asyncio.create_task(disconnected())
+                    running = asyncio.create_task(self._drive(scope, None if body is None else bytes(body),
+                                                              Budget(deadline, cancellation), control))
+                    try:
+                        done, _ = await asyncio.wait((monitor, running), return_when=asyncio.FIRST_COMPLETED)
+                        if running not in done:
+                            cancellation.set()
+                            running.cancel()
+                            await asyncio.gather(running, return_exceptions=True)
+                            return
+                        response = await running
+                    finally:
+                        monitor.cancel()
+                        if not running.done():
+                            cancellation.set()
+                            running.cancel()
+                        await asyncio.gather(monitor, running, return_exceptions=True)
+                else:
+                    response = await self._drive(scope, None if body is None else bytes(body),
+                                                 Budget(deadline, cancellation), control)
+            except TimeoutError:
+                response = self._finish(self._error(None, scope["path"].startswith("/api/"),
+                                                    408, "deadline", "the request took too long"))
+            except HttpError as exc:
+                response = self._finish(self._error(None, scope["path"].startswith("/api/"),
+                                                    exc.status, exc.code, str(exc)))
             finally:
-                self._pending -= 1
+                cancellation.set()
+                if control:
+                    self._control_pending -= 1
+                else:
+                    self._pending -= 1
         await send({"type": "http.response.start", "status": response.status,
                     "headers": [(k.encode("latin-1"), v.encode("latin-1")) for k, v in response.headers]})
         await send({"type": "http.response.body", "body": response.body})
 
+    async def _owner(self, fn, *args):
+        return await asyncio.get_running_loop().run_in_executor(self._pool, fn, *args)
+
+    def _submit_io(self, work, allowance, control):
+        pool, slot = (self._control_pool, self._control_slot) if control else (self._io_pool, self._io_slots)
+        with self._job_lock:
+            key = work.key if work.share else None
+            if key is not None and key in self._flights:
+                return self._flights[key]
+            if not slot.acquire(blocking=False):
+                raise ServiceError("admission")
+            try:
+                future = pool.submit(work.run, allowance)
+            except BaseException:
+                slot.release()
+                raise
+            self._jobs[future] = allowance.cancelled
+            if key is not None:
+                self._flights[key] = future
+        def finished(f):
+            with self._job_lock:
+                self._jobs.pop(f, None)
+                if key is not None:
+                    self._flights.pop(key, None)
+            slot.release()
+        future.add_done_callback(finished)
+        return future
+
+    @staticmethod
+    def _advance(steps, value=None, error=None):
+        try:
+            return False, steps.throw(error) if error is not None else steps.send(value)
+        except StopIteration as done:
+            return True, done.value
+
+    async def _drive(self, scope, body, allowance, control):
+        steps = self.handle(scope, body, allowance)
+        value = error = None
+        try:
+            while True:
+                if allowance.cancelled.is_set() and error is None:
+                    error = ServiceError("deadline")
+                done, work = await self._owner(self._advance, steps, value, error)
+                if done:
+                    return work
+                try:
+                    allowance.remaining()
+                    future = self._submit_io(work, allowance, control)
+                    wrapped = asyncio.wrap_future(future)
+                    # A late exception is consumed without formatting/logging its
+                    # potentially private text, even if the browser went away.
+                    wrapped.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+                    value = await asyncio.wait_for(asyncio.shield(wrapped), allowance.remaining())
+                    error = None
+                except Exception as exc:
+                    if isinstance(exc, TimeoutError):
+                        allowance.cancelled.set()
+                        exc = ServiceError("deadline")
+                    value, error = None, exc
+        except BaseException:
+            allowance.cancelled.set()
+            # Unwind on the owner: outstanding grants become unknown; no late
+            # completion can commit or expose private data after cancellation.
+            await asyncio.shield(self._owner(self._advance, steps, None, ServiceError("deadline")))
+            raise
+        finally:
+            await asyncio.shield(self._owner(steps.close))
+
     def close(self):
+        self._stopping = True
+        for key in list(self.sessions._sessions):
+            self.end_session(key)
+        self.sessions._flows.clear()
+        self.sessions._completing.clear()
+        with self._job_lock:
+            for cancel in self._jobs.values():
+                cancel.set()
+        # Bounded transports observe cancellation at most every 100 ms. No new
+        # work can enter; workers have no authority to commit their results.
+        self._io_pool.shutdown(wait=True, cancel_futures=True)
+        self._control_pool.shutdown(wait=True, cancel_futures=True)
+        if self.sessions.replay_store is not None:
+            self.sessions.replay_store.close()
+            self.sessions.replay_store = None
         if self._register is not None:
             self._register.close()
             self._register = None
 
     # -- one request -----------------------------------------------------------------
 
-    def handle(self, scope, body: bytes | None) -> Response:
+    def handle(self, scope, body: bytes | None, allowance=None):
         api = scope["path"] == "/api" or scope["path"].startswith("/api/")
         req = None
         try:
+            if self._stopping:
+                raise HttpError(503, "stopping", "the service is stopping")
             req = self._request(scope, body, api)
-            response = self._render(req, self._dispatch(req))
+            ticket = _fresh()
+            if allowance is not None:
+                self._tickets[ticket] = (req, allowance.cancelled)
+            response = self._render(req, (yield from self._dispatch(req)))
         except HttpError as exc:
             response = self._error(req, api, exc.status, exc.code, str(exc))
         except (Refused, LedgerRefused) as exc:
@@ -263,18 +420,30 @@ class App:
             response = self._error(req, api, status, exc.code, str(exc).split(": ", 1)[-1])
         except OidcError as exc:  # fixed phrases, never token contents
             response = self._error(req, api, 400, "sign_in", f"sign-in failed: {exc}")
+        except PluginRefused:
+            response = self._error(req, api, 409, "plugin_refused", "the target refused the request")
+        except sqlite3.IntegrityError:
+            response = self._error(req, api, 409, "conflict", "the command conflicts with a recorded decision")
+        except ServiceError as exc:
+            response = self._error(req, api, 503 if str(exc) == "admission" else 504,
+                                   "io_unavailable", "external I/O did not complete")
         except Busy:
             response = self._error(req, api, 503, "busy", "too many sign-ins are under way: try again soon")
         except Exception as exc:  # noqa: BLE001 - an opaque reference, never the exception's text
             ref = secrets.token_hex(4)
             log.error("internal error %s (ref %s)", type(exc).__name__, ref)
             response = self._error(req, api, 500, "internal", f"something went wrong (ref {ref})")
+        finally:
+            if req is not None and allowance is not None:
+                self._tickets.pop(ticket, None)
         log.info("%s %s %d", scope.get("method", "-"), req.route if req else "-", response.status)
         return self._finish(response)
 
     @staticmethod
     def _finish(response: Response) -> Response:
         """Every response: its media type and the security headers."""
+        if len(response.body) > 8 * 1024 * 1024:
+            response = Response(413, b"response exceeds its byte budget", "text/plain; charset=utf-8")
         response.headers += [("content-type", response.type), *SECURITY_HEADERS]
         return response
 
@@ -294,14 +463,18 @@ class App:
             if eq and name not in cookies:
                 cookies[name] = value
         try:
-            query = _unique(parse_qsl(scope.get("query_string", b"").decode("latin-1"), keep_blank_values=True))
+            query = _unique(parse_qsl(scope.get("query_string", b"").decode("latin-1"), keep_blank_values=True, max_num_fields=200))
             form = {}
             if scope["method"] == "POST":
                 kind = headers.get("content-type", "").split(";")[0].strip().lower()
                 if kind == "application/x-www-form-urlencoded":
                     form = _unique(parse_qsl(body.decode(), keep_blank_values=True, max_num_fields=200))
                 elif kind == "application/json":
-                    form = json.loads(body, object_pairs_hook=_unique)
+                    from ..service_client import json_value
+                    try:
+                        form = json_value(body)
+                    except ServiceError:
+                        raise HttpError(400, "form", "the JSON request couldn't be read") from None
                     if not isinstance(form, dict):
                         raise HttpError(400, "form", "a JSON body is an object")
                 else:
@@ -310,7 +483,7 @@ class App:
             raise HttpError(400, "form", "the request couldn't be read") from None
         path = (scope["path"][4:] or "/") if api else scope["path"]
         req = Request(scope["method"], path, api, query, headers, cookies, form)
-        found = self.sessions.get(cookies.get(SESSION_COOKIE))
+        found = None if re.fullmatch(r"/auth/backchannel/[^/]+", path) else self.sessions.get(cookies.get(SESSION_COOKIE))
         if found:
             req.key, req.session = found
         return req
@@ -324,9 +497,45 @@ class App:
             if method != req.method:
                 continue
             req.route = fn.__name__
-            if method == "POST":
+            if method == "POST" and fn is not backchannel_logout:
                 self._check_write(req)
-            return fn(self, req, **match.groupdict())
+            args = match.groupdict()
+            # Every production remote call in a command must have been observed
+            # by this read-only preparation. Commit cannot start a new call.
+            kind, operands = fn.__name__, args
+            if fn is session_write:
+                kind = args["action"]
+            if fn is sign_now and req.session is not None and req.session.signing:
+                kind, operands = req.session.signing["kind"], req.session.signing["args"]
+            observations = Observations()
+            observations.preparing = False
+            if kind in {"open_session", "draft", "assist", "review_conflicts", "sign", "correct_answer_key"}:
+                if fn is sign_now:
+                    self.check_intent(req)
+                    intent = req.session.signing
+                    if req.form.get("intent") != intent["id"]:
+                        raise HttpError(409, "stale_intent", "this confirmation was replaced: look again")
+                _, observations = yield from prepare(self, req, lambda: preview(self, req, kind, operands,
+                    step_up=req.session.step_up if fn is sign_now else None), register=True)
+            with observations.use():
+                if fn is sign_now and observations.commit_check is not None:
+                    with self.register.revalidating(observations.commit_check):
+                        result = fn(self, req, **args)
+                else:
+                    result = fn(self, req, **args)
+            if inspect.isgenerator(result):
+                value = error = None
+                while True:
+                    with observations.use():
+                        done, work = self._advance(result, value, error)
+                    if done:
+                        return work
+                    try:
+                        value = yield work
+                        error = None
+                    except BaseException as exc:
+                        value, error = None, exc
+            return result
         if methods:
             raise HttpError(405, "method", "method not allowed")
         raise HttpError(404, "not_found", "no such page")
@@ -378,7 +587,8 @@ class App:
     # -- who is asking ---------------------------------------------------------------
 
     def viewer(self, req: Request, profile: str) -> tuple[Session, frozenset]:
-        s = req.session
+        s = self.sessions.by_key(req.key)
+        req.session = s
         if s is None:
             raise HttpError(401, "signed_out", "sign in first")
         roles = self.roles(s, profile)
@@ -402,9 +612,12 @@ class App:
         return {"name": profile, "version": document["version"] if document else None}
 
     def person(self, req: Request) -> Session:
-        s = req.session
+        s = self.sessions.by_key(req.key)
+        req.session = s
         if s is None:
             raise HttpError(401, "signed_out", "sign in first")
+        if self.config.person(s.iss, s.sub) != s.person:
+            raise HttpError(403, "identity", "the principal mapping changed: sign in again")
         if s.person is None:
             raise HttpError(403, "unmapped", "this account isn't in EITL's people table: it can view, "
                                              "not write or sign")
@@ -425,6 +638,48 @@ class App:
             self.attestations.revoke(s.step_up["attestation"])
         s.signing = s.step_up = None
 
+    def open_replays(self):
+        if self.sessions.replay_store is None:
+            path = self.register._db.execute("PRAGMA database_list").fetchone()[2]
+            try:
+                self.sessions.replay_store = ReplayStore(path + ".web-logout.sqlite3" if path else ":memory:")
+            except sqlite3.Error:
+                raise Busy from None
+
+    def end_session(self, key):
+        if key is None:
+            return  # absence of a browser session is not shared ownership
+        s = self.sessions._sessions.get(key)
+        if s is not None:
+            self.forget_signing(s)
+        self.sessions.end(key)
+        for request, cancel in list(self._tickets.values()):
+            if request.key == key:
+                cancel.set()
+
+    def check_intent(self, req):
+        s = self.person(req)
+        intent = s.signing
+        if intent is None:
+            return
+        ref = intent["profile"]
+        if intent.get("latest") is not None and self.signing_profile(ref["name"]) != intent["latest"]:
+            raise HttpError(409, "stale_view", "the profile changed: review the command again")
+        binding = intent.get("binding")
+        if binding and "session" in binding:
+            with self.acting(s):
+                found = self.register.session(binding["session"], actor=s.person)
+            if (found["expert"] != s.person or str(found["turns"][-1]["n"]) != binding["turn"]
+                    or (found["confirmation"] or {}).get("id") != binding["confirmation"]):
+                raise HttpError(409, "stale_view", "the confirmed session changed: look again")
+        if binding and "ruling" in binding:
+            if self.register.get(binding["ruling"]).subject_id != binding["subject"]:
+                raise HttpError(409, "stale_view", "the comparison's ruling changed: review it again")
+        if binding and "move" in binding:
+            if not any(q["run_id"] == binding["run"] and any(m["id"] == binding["move"] for m in q["moves"])
+                       for q in self.register.engineering_signoff_queue(ref["name"])):
+                raise HttpError(409, "stale_view", "the displayed engineering queue changed: review it again")
+
     @staticmethod
     def request_id(req: Request) -> str:
         """The id the form was given when it was shown: submitting it twice is one request."""
@@ -441,9 +696,11 @@ class App:
             replacing=req.cookies.get(FLOW_COOKIE), purpose=purpose, provider=provider,
             state=secrets.token_urlsafe(32), nonce=secrets.token_urlsafe(32), verifier=verifier, next=next,
             session=req.key, intent=intent)
-        url = self.clients[provider].authorize_url(redirect_uri=self.config.redirect_uri, state=flow.state,
-                                                   nonce=flow.nonce, challenge=challenge,
-                                                   step_up=purpose == "step_up", level=level)
+        url, _ = yield from prepare(self, req, lambda: self.clients[provider].authorize_url(
+            redirect_uri=self.config.redirect_uri, state=flow.state, nonce=flow.nonce, challenge=challenge,
+            step_up=purpose == "step_up", level=level))
+        if flow not in self.sessions._flows.values():
+            raise HttpError(409, "sign_in", "this sign-in ended: start again")
         return url, _cookie(FLOW_COOKIE, token, lax=True, max_age=600)
 
 
@@ -485,7 +742,7 @@ def login(app: App, req: Request, provider: str):
     if provider not in app.clients:
         raise HttpError(404, "not_found", "no such identity provider")
     next_ = req.query.get("next", "/")
-    url, cookie = app.flow(req, "login", provider, next=next_ if _NEXT.fullmatch(next_) else "/")
+    url, cookie = yield from app.flow(req, "login", provider, next=next_ if _NEXT.fullmatch(next_) else "/")
     return Response(303, headers=[("location", url), cookie])
 
 
@@ -495,25 +752,34 @@ def callback(app: App, req: Request):
     clear = _cookie(FLOW_COOKIE, "", lax=True, max_age=0)
     if flow is None:
         raise HttpError(400, "sign_in", "this sign-in wasn't started by this browser, or it expired: start again")
+    if flow is not None:
+        req.key = flow.session
+        req.session = app.sessions.by_key(flow.session)
     if not req.query.get("code"):  # the provider refused, or sent nothing
         raise HttpError(400, "sign_in", "the identity provider didn't sign you in")
-    claims = app.clients[flow.provider].exchange(req.query["code"], redirect_uri=app.config.redirect_uri,
-                                                 verifier=flow.verifier, nonce=flow.nonce)
+    try:
+        claims, _ = yield from prepare(app, req, lambda: app.clients[flow.provider].exchange(
+            req.query["code"], redirect_uri=app.config.redirect_uri, verifier=flow.verifier, nonce=flow.nonce))
+        if not app.sessions.flow_live(flow, claims):
+            raise HttpError(400, "sign_in", "this sign-in was revoked: start again")
+    finally:
+        app.sessions.finish_flow(flow)
     provider = app.config.providers[flow.provider]
     groups = provider.group_names(claims.get(provider.groups_claim))
     iss, sub = claims["iss"], claims["sub"]
     if flow.purpose == "login":
-        app.sessions.end(flow.session)  # the browser's session when it started signing in
+        app.end_session(flow.session)  # the browser's session when it started signing in
         token = app.sessions.start(provider=flow.provider, iss=iss, sub=sub, person=app.config.person(iss, sub),
-                                   groups=groups)
+                                   groups=groups, sid=claims.get("sid"))
         return View("Signed in", {"next": flow.next}, H.link(flow.next, "Continue"), refresh=flow.next,
                     cookies=[clear, _cookie(SESSION_COOKIE, token)])
     s = app.sessions.by_key(flow.session)
     if s is None or s.signing is None or s.signing["id"] != flow.intent:
         raise HttpError(400, "step_up", "the signature this sign-in was for is gone or was replaced: start again")
-    if (flow.provider, iss, sub) != (s.provider, s.iss, s.sub):
+    if (flow.provider, iss, sub, claims.get("sid")) != (s.provider, s.iss, s.sub, s.sid):
         app.forget_signing(s)
         raise HttpError(403, "step_up", "sign in again as the account that started the signature")
+    app.check_intent(req)
     if s.step_up is not None:
         app.attestations.revoke(s.step_up["attestation"])
     s.step_up = {"intent": s.signing["id"], "groups": groups, "attestation": app.attestations.issue(
@@ -522,9 +788,27 @@ def callback(app: App, req: Request):
                 cookies=[clear])
 
 
+@route("POST", r"/auth/backchannel/(?P<provider>[^/]+)")
+def backchannel_logout(app: App, req: Request, provider: str):
+    # This alone is exempt from browser write checks. Token verification is its
+    # authorization, independent of every cookie and browser Origin.
+    if provider not in app.clients or req.headers.get("content-type", "").split(";")[0].strip().lower() != (
+            "application/x-www-form-urlencoded"):
+        raise HttpError(400, "logout", "invalid logout request")
+    req.key = req.session = None
+    try:
+        claims, _ = yield from prepare(app, req, lambda: app.clients[provider].logout(req.field("logout_token")))
+        app.open_replays()
+        for key in app.sessions.logout_event(provider, claims):
+            app.end_session(key)
+    except (OidcError, Busy, ServiceError):
+        raise HttpError(400, "logout", "invalid logout request") from None
+    return Response(200, b"", "application/json")
+
+
 @route("POST", r"/logout")
 def logout(app: App, req: Request):
-    app.sessions.end(req.key)
+    app.end_session(req.key)
     return Response(303, headers=[("location", "/"), _cookie(SESSION_COOKIE, "", max_age=0)])
 
 
@@ -532,7 +816,7 @@ def logout(app: App, req: Request):
 
 
 def begin_signature(app: App, req: Request, kind: str, args: dict, *, seen: tuple, profile: str, back: str,
-                    what: str):
+                    what: str, binding=None, current=False):
     """Hold a signature on what this session was shown, until its step-up. The
     intent has its own id and the digest of exactly what it signs (the register
     command and its arguments: what the attestation names and the register checks).
@@ -542,7 +826,9 @@ def begin_signature(app: App, req: Request, kind: str, args: dict, *, seen: tupl
         raise HttpError(409, "not_seen", "sign only what you were shown: open it again")
     app.forget_signing(s)
     s.signing = {"id": _fresh(), "digest": signing_intent(kind, args), "kind": kind, "args": args,
-                 "profile": app.signing_profile(profile), "back": back, "what": what, "request_id": _fresh()}
+                 "profile": app.signing_profile(profile), "back": back, "what": what, "request_id": _fresh(), "binding": binding,
+                 "latest": app.signing_profile(profile if isinstance(profile, str) else profile["name"])
+                 if current or isinstance(profile, str) else None}
     return Done({"next": "/signing", "intent": s.signing["id"]}, "/signing")
 
 
@@ -558,7 +844,7 @@ def signing(app: App, req: Request):
         access = ((app.register.profile_document(ref["name"], ref["version"]) if ref["version"] else None)
                   or {}).get("access") or {}
         level = app.config.providers[s.provider].levels.get(access.get("sign_level"))
-        url, cookie = app.flow(req, "step_up", s.provider, intent=intent["id"], level=level)
+        url, cookie = yield from app.flow(req, "step_up", s.provider, intent=intent["id"], level=level)
         return View("Sign in again to sign", {"intent": shown, "step_up_url": url},
                     [H.h("p", intent["what"]), H.pretty(intent["args"]),
                      H.h("p", H.link(url, "Sign in again to sign")),
@@ -573,19 +859,28 @@ def signing(app: App, req: Request):
 def sign_now(app: App, req: Request):
     """Sign the intent this form was shown for, and only that one."""
     s = app.person(req)
+    app.check_intent(req)
     intent, step_up = s.signing, s.step_up
     if intent is None:
         raise HttpError(404, "nothing_to_sign", "nothing is waiting for your signature")
     if req.form.get("intent") != intent["id"]:
         raise HttpError(409, "stale_intent", "this confirmation is for a signature that was replaced: look again")
-    s.signing = s.step_up = None  # one step-up, one signature, whatever happens next
-    if step_up is None or step_up["intent"] != intent["id"]:
-        raise HttpError(403, "step_up", "sign in again before signing")
-    if intent["kind"] not in SIGNATURES:
-        raise HttpError(400, "form", "not a signature")
-    with app.acting(s, step_up):
-        result = getattr(app.register, intent["kind"])(**intent["args"], actor=s.person,
-                                                       request_id=intent["request_id"])
+    try:
+        if step_up is None or step_up["intent"] != intent["id"]:
+            raise HttpError(403, "step_up", "sign in again before signing")
+        if intent["kind"] not in SIGNATURES:
+            raise HttpError(400, "form", "not a signature")
+        with app.acting(s, step_up), app.register.revalidating(lambda: app.check_intent(req)):
+            result = getattr(app.register, intent["kind"])(**intent["args"], actor=s.person,
+                                                           request_id=intent["request_id"])
+    finally:
+        # The intent remains available to revalidation under BEGIN IMMEDIATE;
+        # no await/request can interleave this owner step. It is then spent on
+        # both success and refusal, without consuming an attestation twice.
+        s.signing = s.step_up = None
+        if step_up is not None:
+            app.attestations.revoke(step_up["attestation"])
+
     return Done({"signed": intent["kind"], "result": result}, intent["back"])
 
 
@@ -629,6 +924,11 @@ def queues(app: App, req: Request, profile: str):
         s.saw("invariant", p["id"])
     for c in data["golden_changes"]:
         s.saw("golden_change", c["id"])
+    for q in data["engineering_signoffs"]:
+        for m in q["moves"]:
+            s.saw("move", q["run_id"], m["case_id"], m["id"])
+    for c in data["corrections_to_validate"]:
+        s.saw("correction", c["id"])
     stale, membership = data["stale_golden_cases"], None
     if stale:
         membership = reg.find_record("golden", "digest", stale["membership"])
@@ -655,11 +955,15 @@ def queues(app: App, req: Request, profile: str):
          for c in data["golden_changes"]] or H.h("p", "Nothing here."),
         H.h("h2", "Engineering patches awaiting the lead's sign-off"),
         [H.h("div", H.h("p", q["change"], ": ", q["summary"], " (", q["id"], ", run ", q["run_id"], ")"),
-             H.table(("Moved case", "Manifest", "Outcome"),
-                     [(m["case_id"], m["id"], H.pretty(m["outcome"])) for m in q["moves"]]))
+             H.table(("Moved case", "Manifest", "Outcome", "Sign off"),
+                     [(m["case_id"], m["id"], H.pretty(m["outcome"]),
+                       H.form(H.path("engineering", q["run_id"], "sign-off"), s.csrf,
+                              "Sign off this case (signs in again)", hidden={"case_id": m["case_id"], "move_id": m["id"]}))
+                      for m in q["moves"]]))
          for q in data["engineering_signoffs"]] or H.h("p", "Nothing here."),
         H.h("h2", "Answer key corrections to validate"),
-        [H.h("div", H.h("p", c["case_id"], ": ", c["statement"], " (by ", c["author"], ")"), H.pretty(c["expected"]))
+        [H.h("div", H.h("p", c["case_id"], ": ", c["statement"], " (by ", c["author"], ")"), H.pretty(c["expected"]), H.h("p", "Manifest: ", c["manifest_id"]),
+             H.form(H.path("corrections", c["id"], "validate"), s.csrf, "Validate (signs in again)"))
          for c in data["corrections_to_validate"]] or H.h("p", "Nothing here."),
         H.h("h2", "Release candidate"),
         H.link(H.path("profiles", profile, "release"), data["release_candidate"]) if data["release_candidate"]
@@ -709,6 +1013,11 @@ def ruling(app: App, req: Request, ruling_id: str):
                       "" if not x["authentication"] else
                       f"acr {x['authentication'].get('acr')} at {x['authentication'].get('auth_time')}")
                      for x in signatures if x["verified"]]),
+            H.h("h2", "Comparison details"),
+            [H.link(H.path("evidence", record_id), record_id) for record_id in sorted(set(
+                subject.manifest.get("reviewer_record_ids", []) +
+                ([subject.manifest["evaluation_context_id"]] if subject.manifest.get("evaluation_context_id") else []) +
+                [v["manifest_id"] for v in r.content.get("expected_value_revisions", []) if isinstance(v, dict) and "manifest_id" in v]))],
             H.h("h2", "Act on this subject"), forms or H.h("p", "Nothing for you to do here."),
             H.h("h2", "Subject manifest"), H.h("p", "Subject ", H.h("code", subject.id)), H.pretty(subject.manifest)]
     return View(f"Ruling {ruling_id}", data, body)
@@ -882,8 +1191,20 @@ def session_view(app: App, req: Request, session_id: str):
                  if candidates else None,
                  H.form(act + "/draft", s.csrf, "Draft the ruling",
                         [H.text_input(f"scope.{d}", f"Scope {d} (comma-separated, empty for any)")
-                         for d in profile["scope_dimensions"]], hidden=at) if found["confirmation"] else None,
+                         for d in profile["scope_dimensions"]], hidden=at) if found["confirmation"] and found["confirmation"]["body"]["triage"][
+                            "resolved_route"].startswith("ruling:") else None,
                  H.form(act + "/grant", s.csrf, "Get full-case access", hidden={"request_id": _fresh()})]
+    confirmed_route = (found["confirmation"] or {}).get("body", {}).get("triage", {}).get("resolved_route")
+    command = {"tolerance": "record_tolerance", "engineering_ticket": "file_engineering_ticket",
+               "answer_key_correction": "correct_answer_key"}.get(confirmed_route)
+    data["command"] = command if owner else None
+    if owner and command:
+        confirmation = found["confirmation"]["id"]
+        s.saw("confirmed", session_id, confirmation, str(latest), command)
+        fields = [H.text_input("expected." + f, "Expected " + f, required=True) for f in triage["fields"]] if (
+            command == "correct_answer_key") else []
+        body.append(H.form(act + "/" + command, s.csrf, "Confirm " + confirmed_route.replace("_", " ") +
+                           " (signs in again)", fields, hidden=at | {"confirmation": confirmation}))
     return View(f"Session on {found['case_id']}", data, body)
 
 
@@ -913,7 +1234,30 @@ def session_write(app: App, req: Request, session_id: str, action: str):
         if action == "assist":
             if app.assistant is None:
                 raise HttpError(404, "no_assistant", "no session assistant is configured")
-            return Done({"turns": app.assistant.reply(reg, session_id, actor=s.person)}, back)
+            if not hasattr(app.assistant, "reply_steps"):
+                return Done({"turns": app.assistant.reply(reg, session_id, actor=s.person)}, back)
+            assistant_steps = app.assistant.reply_steps(reg, session_id, actor=s.person)
+        else:
+            assistant_steps = None
+    if assistant_steps is not None:
+        ends = time.monotonic() + min(60, app.assistant.deadline)
+        answer = None
+        while True:
+            s = app.person(req)
+            with app.acting(s):
+                try:
+                    work = assistant_steps.send(answer)
+                except StopIteration as done:
+                    return Done({"turns": done.value}, back)
+            guard = Guard(app, req, register=True)
+            try:
+                answer = yield ModelCall.of(app.assistant.provider, work, ends)
+                if time.monotonic() >= ends:
+                    raise ServiceError("deadline")
+            finally:
+                guard.check()
+    s = app.person(req)
+    with app.acting(s):
         rid = app.request_id(req)
         if action == "say":
             return Done(reg.say(session_id, req.field("text"), actor=s.person, request_id=rid), back)
@@ -945,7 +1289,28 @@ def grant(app: App, req: Request, session_id: str):
     if not s.has_seen("session", session_id):
         raise HttpError(409, "not_seen", "open the session first")
     with app.acting(s):
-        token = app.register.grant_full_case(session_id, actor=s.person, request_id=app.request_id(req))
+        steps = app.register.grant_full_case_steps(session_id, actor=s.person, request_id=app.request_id(req))
+        plugin, case = next(steps)
+    guard = Guard(app, req, register=True)
+    try:
+        from ..service_client import json_bytes
+        from ..remote import RemotePlugin
+        if isinstance(plugin, RemotePlugin):
+            token = yield Call(plugin, "grant_full_case", json_bytes([case]), json_bytes({"actor": s.person}))
+        else:  # local reference plugins may own their own SQLite connection
+            token = plugin.grant_full_case(case, actor=s.person)
+        guard.check()
+    except BaseException as exc:
+        steps.throw(exc)
+        raise
+    else:
+        with app.acting(app.person(req)):
+            try:
+                steps.send(token)
+            except StopIteration as done:
+                token = done.value
+    finally:
+        steps.close()
     return View("Full-case access", {"grant": token},
                 [H.h("p", "Use this grant in the target's case viewer. It is shown once and expires soon."),
                  H.h("pre", token), H.link(H.path("sessions", session_id), "Back to the session")])
@@ -955,3 +1320,123 @@ def grant(app: App, req: Request, session_id: str):
 def stylesheet(app: App, req: Request):
     css = resources.files(__package__).joinpath("eitl.css").read_bytes()
     return Response(200, css, "text/css; charset=utf-8")
+
+
+@route("POST", r"/sessions/(?P<session_id>[^/]+)/(?P<command>record_tolerance|file_engineering_ticket|correct_answer_key)")
+def session_command(app: App, req: Request, session_id: str, command: str):
+    s = app.person(req)
+    confirmation, turn = req.field("confirmation"), req.field("turn")
+    with app.acting(s):
+        found = app.register.session(session_id, actor=s.person)
+    if (found["expert"] != s.person or (found["confirmation"] or {}).get("id") != confirmation
+            or str(found["turns"][-1]["n"]) != turn):
+        raise HttpError(409, "stale_view", "act on your current confirmed session")
+    expected_route = {"record_tolerance": "tolerance", "file_engineering_ticket": "engineering_ticket",
+                      "correct_answer_key": "answer_key_correction"}[command]
+    if found["confirmation"]["body"]["triage"]["resolved_route"] != expected_route:
+        raise HttpError(409, "route", "this is not the confirmed route")
+    args = {"session_id": session_id}
+    if command == "correct_answer_key":
+        fields = app.register.profile_document(found["profile"], found["profile_version"])["triage"]["fields"]
+        args["expected"] = {f: req.field("expected." + f) for f in fields}
+    return begin_signature(app, req, command, args, seen=("confirmed", session_id, confirmation, turn, command),
+                           profile=found["profile"], back=H.path("sessions", session_id),
+                           what=f"{command} on {found['case_id']}, confirmation {confirmation}, turn {turn}",
+                           binding={"session": session_id, "confirmation": confirmation, "turn": turn})
+
+
+@route("POST", r"/corrections/(?P<correction_id>[^/]+)/validate")
+def validate_correction(app: App, req: Request, correction_id: str):
+    correction = app.register.answer_key_correction(correction_id)
+    return begin_signature(app, req, "validate_correction", {"correction_id": correction_id},
+                           seen=("correction", correction_id), profile=correction["profile"],
+                           back=H.path("profiles", correction["profile"]),
+                           what=f"Validate correction {correction_id} on {correction['case_id']}, manifest {correction['manifest_id']}")
+
+
+@route("POST", r"/engineering/(?P<run_id>[^/]+)/sign-off")
+def sign_off_move(app: App, req: Request, run_id: str):
+    run = app.register._engineering_run(run_id)
+    patch = app.register.record(run["patch_id"], "engineering_patch")
+    case, move = req.field("case_id"), req.field("move_id")
+    if not any(q["run_id"] == run_id and any(m["id"] == move and m["case_id"] == case for m in q["moves"])
+               for q in app.register.engineering_signoff_queue(patch["profile"])):
+        raise HttpError(409, "stale_view", "the displayed engineering queue changed: look again")
+    return begin_signature(app, req, "sign_off_move", {"run_id": run_id, "case_id": case, "move_id": move},
+                           seen=("move", run_id, case, move), profile=patch["profile"],
+                           back=H.path("profiles", patch["profile"]), what=f"Sign off {case} in {run_id}, manifest {move}",
+                           binding={"run": run_id, "move": move})
+
+
+def _evidence(app, record_id):
+    reg = app.register
+    for kind in ("reviewer", "revision_manifest", "evaluation"):
+        found = reg.record(record_id, kind)
+        if found is not None:
+            ruling = reg.get(found["ruling_id"] if kind != "evaluation" else found["ruling"]["id"])
+            return kind, found, ruling
+    raise HttpError(404, "not_found", "no such comparison record")
+
+
+@route("GET", r"/evidence/(?P<record_id>[^/]+)")
+def evidence_detail(app: App, req: Request, record_id: str):
+    kind, found, ruling = _evidence(app, record_id)
+    s, roles = app.viewer(req, ruling.profile["name"])
+    if not roles & EXPERTS:
+        raise HttpError(403, "role", "experts review comparison evidence")
+    data = {"id": record_id, "kind": kind, "ruling": ruling.id}
+    body = [H.link(H.path("rulings", ruling.id), ruling.id)]
+    if kind == "reviewer":
+        data["labels"] = [{k: r[k] for k in ("case_id", "label", "criteria", "delta", "rev_id", "statement",
+                                                          "scope", "strata", "classes", "cites") if k in r}
+                          for r in found["labels"]]
+        for label in data["labels"]:
+            case = label["case_id"]
+            body.append(H.pretty(label))
+            if label["label"] == "cannot_judge":
+                s.saw("adjudication", record_id, case, ruling.subject_id, str(app.signing_profile(ruling.profile["name"])["version"]))
+                body.append(H.form(H.path("evidence", record_id, "adjudicate"), s.csrf,
+                                   "Adjudicate this case (signs in again)",
+                                   H.select("label", "Label", ("intended", "real")),
+                                   H.text_input("reason", "Reason", required=True), hidden={"case_id": case}))
+    elif kind == "revision_manifest":
+        data["manifest"] = found
+        s.saw("revision", record_id, ruling.subject_id, str(app.signing_profile(ruling.profile["name"])["version"]))
+        body.append(H.pretty(found))
+        for capacity in ("author", "validator"):
+            body.append(H.form(H.path("evidence", record_id, "sign"), s.csrf,
+                               capacity + " (signs in again)", hidden={"capacity": capacity}))
+    else:
+        data["reviewer_record_ids"] = found["reviewer_record_ids"]
+        manifests = [i for (i,) in app.register._db.execute(
+            "SELECT id FROM records WHERE kind='revision_manifest' AND json_extract(body, '$.evaluation_id')=?",
+            (record_id,)).fetchall()]
+        data["revision_manifest_ids"] = manifests
+        body += [H.link(H.path("evidence", i), i) for i in found["reviewer_record_ids"] + manifests]
+    return View("Comparison evidence", data, body)
+
+
+@route("POST", r"/evidence/(?P<record_id>[^/]+)/adjudicate")
+def adjudicate(app: App, req: Request, record_id: str):
+    kind, _, ruling = _evidence(app, record_id)
+    if kind != "reviewer":
+        raise HttpError(400, "form", "adjudicate one reviewer record")
+    case = req.field("case_id")
+    args = {"reviewer_record_id": record_id, "case_id": case, "label": req.field("label"), "reason": req.field("reason")}
+    return begin_signature(app, req, "adjudicate", args, seen=("adjudication", record_id, case, ruling.subject_id,
+                                 str(app.signing_profile(ruling.profile["name"])["version"])),
+                           profile=ruling.profile, back=H.path("evidence", record_id),
+                           what=f"Adjudicate {case} in {record_id}: {args['label']}",
+                           binding={"ruling": ruling.id, "subject": ruling.subject_id}, current=True)
+
+
+@route("POST", r"/evidence/(?P<record_id>[^/]+)/sign")
+def sign_revision(app: App, req: Request, record_id: str):
+    kind, _, ruling = _evidence(app, record_id)
+    if kind != "revision_manifest":
+        raise HttpError(400, "form", "sign one proposed revision manifest")
+    args = {"manifest_id": record_id, "capacity": req.field("capacity")}
+    return begin_signature(app, req, "sign_revision", args, seen=("revision", record_id, ruling.subject_id,
+                                 str(app.signing_profile(ruling.profile["name"])["version"])), profile=ruling.profile,
+                           back=H.path("evidence", record_id), what=f"Sign revision {record_id} as {args['capacity']}",
+                           binding={"ruling": ruling.id, "subject": ruling.subject_id}, current=True)

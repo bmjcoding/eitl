@@ -29,8 +29,8 @@ import json
 import math
 import secrets
 import ssl
+import ipaddress
 import time
-import urllib.error
 import urllib.request
 from typing import Protocol
 from urllib.parse import urlencode, urlsplit
@@ -40,6 +40,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
+from ..io_work import invoke
 from .config import Level, Provider
 
 LEEWAY = 30  # seconds of clock difference tolerated on exp, iat and nbf
@@ -70,24 +71,46 @@ class UrllibClient:
     cap. A failure is reported by status alone; bodies may hold tokens and are
     never echoed."""
 
-    def __init__(self, timeout: float = 10.0):
+    def __init__(self, timeout: float = 10.0, *, dial_addresses=None, ca_file=None):
+        if not 0 < timeout <= 120:
+            raise ValueError("invalid OIDC timeout")
         self.timeout = timeout
+        self.dial_addresses = dict(dial_addresses or {})
+        for address in self.dial_addresses.values():
+            ipaddress.ip_address(address)
+        self._tls = ssl.create_default_context(cafile=ca_file)
         self.opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), NoRedirects(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
 
     def _fetch(self, request) -> dict:
         if urlsplit(request.full_url).scheme != "https":
             raise OidcError("the provider is reached over https only")
+        from ..io_work import limits
+        from ..service_client import ServiceClient, ServiceError, _Deadline
+        p = urlsplit(request.full_url)
+        # Production uses ProxyRPClient. A direct embedded adapter needs a
+        # configured numeric address: no unbounded resolver on request workers.
+        address = self.dial_addresses.get(p.hostname, p.hostname)
         try:
-            with self.opener.open(request, timeout=self.timeout) as response:
-                body = response.read(MAX_RESPONSE + 1)
-        except urllib.error.HTTPError as exc:
-            raise OidcError(f"the provider answered {exc.code}") from None
-        except (urllib.error.URLError, TimeoutError, OSError):
+            ipaddress.ip_address(address)
+        except ValueError:
+            raise OidcError("a direct provider needs a configured numeric address") from None
+        transport = object.__new__(ServiceClient)
+        transport.dial_address, transport.port = address, p.port or 443
+        transport.hostname, transport.authority = p.hostname, p.netloc
+        transport._tls, transport.max_bytes = self._tls, MAX_RESPONSE
+        seconds, cancelled = limits(self.timeout)
+        path = p.path + ("?" + p.query if p.query else "")
+        try:
+            status, answer = transport.request_json(request.get_method(), path, request.data or b"",
+                dict(request.header_items()), _Deadline(time.monotonic() + seconds, cancelled))
+        except ServiceError:
             raise OidcError("the provider could not be reached") from None
-        if len(body) > MAX_RESPONSE:
-            raise OidcError("the provider's response is too large")
-        return _json(body)
+        if status != 200:
+            raise OidcError(f"the provider answered {status}")
+        if not isinstance(answer, dict):
+            raise OidcError("not a JSON object")
+        return answer
 
     def get_json(self, url):
         return self._fetch(urllib.request.Request(url, headers={"Accept": "application/json"}))
@@ -120,7 +143,7 @@ def _constant(name):
 def _json(raw: bytes) -> dict:
     try:
         value = json.loads(raw, object_pairs_hook=_unique, parse_constant=_constant)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         raise OidcError("not JSON") from None
     if not isinstance(value, dict):
         raise OidcError("not a JSON object")
@@ -148,6 +171,8 @@ def pkce() -> tuple[str, str]:
 def _public_key(jwk: dict, alg: str):
     try:
         if alg == "RS256":
+            if len(jwk["n"]) > 1400 or len(jwk["e"]) > 8:
+                raise OidcError("the provider's key is too large")
             n, e = (int.from_bytes(_unb64(jwk[k]), "big") for k in ("n", "e"))
             key = rsa.RSAPublicNumbers(e, n).public_key()
             if key.key_size < 2048:
@@ -163,7 +188,7 @@ def _public_key(jwk: dict, alg: str):
 
 def verify_signature(token: str, keys: list[dict]) -> dict:
     """The verified claims of a compact JWS, against a published key set."""
-    if not isinstance(token, str) or token.count(".") != 2:
+    if not isinstance(token, str) or len(token) > 16384 or token.count(".") != 2:
         raise OidcError("malformed token")
     head, body, sig = token.split(".")
     header = _json(_unb64(head))
@@ -180,6 +205,8 @@ def verify_signature(token: str, keys: list[dict]) -> dict:
         if alg == "RS256":
             key.verify(signature, signed, padding.PKCS1v15(), hashes.SHA256())
         else:  # a JWS ECDSA signature is r and s, 32 bytes each
+            if len(signature) != 64:
+                raise OidcError("malformed signature")
             r, s = int.from_bytes(signature[:32], "big"), int.from_bytes(signature[32:], "big")
             key.verify(encode_dss_signature(r, s), signed, ec.ECDSA(hashes.SHA256()))
     except InvalidSignature:
@@ -217,8 +244,43 @@ def check_claims(claims: dict, *, issuer: str, client_id: str, nonce: str, now: 
         raise OidcError("token expired or not yet valid")
     if not isinstance(claims.get("nonce"), str) or not hmac.compare_digest(claims["nonce"], nonce):
         raise OidcError("token nonce not this sign-in's")
-    if not isinstance(claims.get("sub"), str) or not claims["sub"]:
+    if "events" in claims:
+        raise OidcError("not an ID token")
+    if "sid" in claims and not identifier(claims["sid"]):
+        raise OidcError("token session missing")
+    if not identifier(claims.get("sub")):
         raise OidcError("token subject missing")
+    return claims
+
+
+LOGOUT_EVENT = "http://schemas.openid.net/event/backchannel-logout"
+
+
+def identifier(value):
+    if not isinstance(value, str) or not 0 < len(value) <= 256 or any(ord(c) < 32 for c in value):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        return False
+    return True
+
+
+def check_logout(claims, *, issuer, client_id, now):
+    if claims.get("iss") != issuer or claims.get("aud") not in (client_id, [client_id]):
+        raise OidcError("logout issuer or audience not accepted")
+    if (not numeric_date(claims.get("iat")) or not numeric_date(claims.get("exp"))
+            or not now - 300 <= claims["iat"] <= now + LEEWAY
+            or not now - LEEWAY < claims["exp"] <= claims["iat"] + 300
+            or claims["exp"] <= claims["iat"]
+            or ("nbf" in claims and (not numeric_date(claims["nbf"]) or claims["nbf"] > now + LEEWAY))):
+        raise OidcError("logout times not accepted")
+    if (not identifier(claims.get("jti")) or "nonce" in claims
+            or claims.get("events") != {LOGOUT_EVENT: {}}
+            or not ("sub" in claims or "sid" in claims)
+            or any(not identifier(claims[k]) for k in ("sub", "sid") if k in claims)
+            or any(k in claims for k in ("scope", "token_use", "auth_time", "acr", "amr", "azp"))):
+        raise OidcError("not a logout token")
     return claims
 
 
@@ -228,10 +290,11 @@ class Client:
     def __init__(self, provider: Provider, http: HttpClient, clock, monotonic=time.monotonic):
         self.provider, self.http, self.clock, self.monotonic = provider, http, clock, monotonic
         self._metadata, self._keys, self._fetched = None, [], None
+        self._failed_refresh = None
 
     def metadata(self) -> dict:
         if self._metadata is None:
-            found = self.http.get_json(self.provider.issuer.rstrip("/") + "/.well-known/openid-configuration")
+            found = invoke(self.http, "get_json", (self.provider.issuer.rstrip("/") + "/.well-known/openid-configuration",), share=True)
             if found.get("issuer") != self.provider.issuer:
                 raise OidcError("the discovery document names another issuer")
             for k in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
@@ -260,19 +323,41 @@ class Client:
         if age is not None and age >= KEYS_TTL:
             self._keys = []  # never used, even if the next fetch fails
         if age is None or (again and age >= KEYS_REFRESH):
-            found = self.http.get_json(self.metadata()["jwks_uri"]).get("keys")
-            self._keys, self._fetched = (found if isinstance(found, list) else []), now
+            if self._failed_refresh is not None and now - self._failed_refresh < KEYS_REFRESH:
+                raise OidcError("key refresh unavailable")
+            try:
+                found = invoke(self.http, "get_json", (self.metadata()["jwks_uri"],), share=True).get("keys")
+            except Exception:
+                self._failed_refresh = now
+                raise
+            if not isinstance(found, list) or len(found) > 128:
+                raise OidcError("key set not accepted")
+            self._keys, self._fetched, self._failed_refresh = found, now, None
         return self._keys
+
+    def logout(self, token):
+        if not isinstance(token, str) or len(token) > 16384 or token.count(".") != 2:
+            raise OidcError("malformed token")
+        header = _json(_unb64(token.split(".")[0]))
+        if header.get("typ") not in (None, "JWT", "logout+jwt"):
+            raise OidcError("not a logout token")
+        try:
+            claims = verify_signature(token, self._key_set())
+        except OidcError:
+            claims = verify_signature(token, self._key_set(again=True))
+        return check_logout(claims, issuer=self.provider.issuer, client_id=self.provider.client_id, now=self.clock())
 
     def exchange(self, code: str, *, redirect_uri: str, verifier: str, nonce: str) -> dict:
         """Redeem the code with the verifier and the client's secret; the verified
         ID token's claims. Only the ID token is used."""
-        answer = self.http.post_form(self.metadata()["token_endpoint"], {
+        answer = invoke(self.http, "post_form", (self.metadata()["token_endpoint"], {
             "grant_type": "authorization_code", "code": code, "redirect_uri": redirect_uri,
-            "code_verifier": verifier}, auth=(self.provider.client_id, self.provider.client_secret))
+            "code_verifier": verifier}, ), {"auth": (self.provider.client_id, self.provider.client_secret)})
         token = answer.get("id_token")
         if not isinstance(token, str):
             raise OidcError("the provider returned no ID token")
+        if len(token) > 16384 or token.count(".") != 2 or _json(_unb64(token.split(".")[0])).get("typ") not in (None, "JWT"):
+            raise OidcError("not an ID token")
         try:
             claims = verify_signature(token, self._key_set())
         except OidcError:  # once more, with the keys fetched again if the throttle allows

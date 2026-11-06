@@ -245,6 +245,20 @@ def issue_grant(ledger: Ledger, grant: Callable[[], str], *, case_id: str, actor
     straight back to the expert. A lost response is unknown and is not retried:
     the expert makes a new request, which is a new grant.
     """
+    steps = grant_steps(ledger, case_id=case_id, actor=actor, request_id=request_id)
+    next(steps)
+    try:
+        token = grant()
+    except Exception as exc:
+        return steps.throw(exc)
+    try:
+        steps.send(token)
+    except StopIteration as done:
+        return done.value
+
+
+def grant_steps(ledger: Ledger, *, case_id: str, actor: str, request_id: str):
+    """Claim and commit stay on the owner; a single yield is the issuance seam."""
     key = PREFIX + hashlib.sha256(canonical_json({"grant": request_id})).hexdigest()[:40]
     # If this process dies mid-issuance, the sweep marks it unknown after the
     # deadline; nothing ever infers it was not issued.
@@ -257,10 +271,13 @@ def issue_grant(ledger: Ledger, grant: Callable[[], str], *, case_id: str, actor
     if not claim.dispatch:
         raise LedgerRefused("already_requested", f"this grant request is {claim.last}; it is not retried")
     try:
-        token = grant()
+        token = yield
     except Exception as exc:  # noqa: BLE001
+        from .plugin import PluginRefused
         code = getattr(exc, "code", None)
-        if code:  # the plugin's definite refusal
+        if isinstance(exc, (PluginRefused, TargetRefused)) and code not in {"unknown_result", "unknown", "transport"}:
+            # Only a receiver's definite refusal is negative evidence. A local
+            # authorization/cancellation error after issuance is still unknown.
             ledger.finish(key, "failed", code=code if code in CODES else "refused")
             raise
         ledger.mark_unknown(key, "the grant's response was lost")

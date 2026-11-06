@@ -46,7 +46,7 @@ def serve(app: App, *, host: str, port: int, certfile=None, keyfile=None) -> uvi
     return uvicorn.Server(uvicorn.Config(app, host=host, port=port, access_log=False, proxy_headers=False,
                                          server_header=False, ssl_certfile=certfile, ssl_keyfile=keyfile,
                                          log_config=None, lifespan="on", limit_concurrency=2 * app.max_pending,
-                                         timeout_keep_alive=5))
+                                         timeout_keep_alive=5, timeout_graceful_shutdown=5))
 
 
 def main(argv=None) -> None:
