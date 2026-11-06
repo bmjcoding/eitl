@@ -683,10 +683,10 @@ def _connect(path, lifecycle, *, check_same_thread: bool = True) -> sqlite3.Conn
     return db
 
 
-def open_ledger(path, clock: Callable[[], datetime] = utc_now) -> ledger_module.Ledger:
+def open_ledger(path, clock: Callable[[], datetime] = utc_now, *, check_same_thread: bool = False) -> ledger_module.Ledger:
     """The effect ledger on its own connection, through the same checked open.
     One caller at a time may use it from any thread (the sweep hops threads)."""
-    return ledger_module.Ledger(_connect(path, lifecycle_module.load(), check_same_thread=False), clock)
+    return ledger_module.Ledger(_connect(path, lifecycle_module.load(), check_same_thread=check_same_thread), clock)
 
 
 class Refused(Exception):

@@ -69,12 +69,15 @@ def json_value(raw):
         raise ServiceError("protocol") from None
 
 
-def bounded_file(path, limit):
+def bounded_file(path, limit, *, validate=None):
     """Do not hang on a FIFO/device or read an unbounded capability file."""
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        status = os.fstat(fd)
+        if not stat.S_ISREG(status.st_mode):
             raise ServiceError("capability")
+        if validate is not None:
+            validate(status)  # policy checks the descriptor which will be read
         raw = os.read(fd, limit + 1)
         if len(raw) > limit:
             raise ServiceError("capability")

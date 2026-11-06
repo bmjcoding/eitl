@@ -179,8 +179,10 @@ class LocalCoordinator:
             heartbeat()
             time.sleep(self._poll)
 
-    def receipt(self, command: str) -> dict | None:
-        row = self._db.execute("SELECT status, to_build FROM commands WHERE command = ?", (command,)).fetchone()
+    def receipt(self, command: str, *, profile: str | None = None) -> dict | None:
+        row = self._db.execute("SELECT status, to_build, profile FROM commands WHERE command = ?", (command,)).fetchone()
+        if row and profile is not None and row[2] != profile:
+            raise CoordinatorRefused("unknown_command")
         return {"status": row[0], "build": row[1]} if row else None
 
     def release_blocked(self, command: str) -> None:

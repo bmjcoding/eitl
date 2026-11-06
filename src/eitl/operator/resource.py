@@ -27,7 +27,7 @@ from .auth import Unauthorized
 class Resource:
     def __init__(self, *, plugin_factory, contract, queue_path, repository, repo,
                  plugin_auth, source_auth, actors, case_grants, source_actors,
-                 source_refs, max_jobs=1024):
+                 source_refs, max_jobs=1024, coordinator_factory=None, coordinator_auth=None, coordinator_actors=()):
         self.plugin_factory, self.contract, self.queue_path = plugin_factory, contract, queue_path
         self.repository, self.repo = repository, repo
         self.plugin_auth, self.source_auth = plugin_auth, source_auth
@@ -35,6 +35,10 @@ class Resource:
         self.source_refs = frozenset(source_refs)  # exact configured main/release/PR refs, no wildcard repository
         if not 1 <= max_jobs <= 10000:
             raise ValueError("invalid operator admission")
+        if (coordinator_factory is None) != (coordinator_auth is None):
+            raise ValueError("coordinator requires explicit authentication and factory")
+        self.coordinator_factory, self.coordinator_auth = coordinator_factory, coordinator_auth
+        self.coordinator_actors = frozenset(coordinator_actors)
         self.max_jobs = max_jobs
         self._stop, self._threads = threading.Event(), []
         with self.db() as db:
@@ -105,6 +109,8 @@ class Resource:
                 raise PluginRefused("grant", "refused")
 
     def dispatch(self, path, authorization, document):
+        if path.startswith("/coordinator/v1/"):
+            return self._coordinator(path.removeprefix("/coordinator/v1/"), authorization, document)
         source = path.startswith("/source/v1/")
         prefix = "/source/v1/" if source else "/v1/"
         if not path.startswith(prefix):
@@ -135,6 +141,32 @@ class Resource:
                     attempt["error"] = "unavailable"
         validate(result, SOURCE_OUTPUTS[op] if source else self.contract.outputs()[op])
         return {"schema": SCHEMA, "operation": name, "request_id": rid, "result": result}
+
+    def _coordinator(self, op, authorization, document):
+        from ..runtime.coordinator import INPUTS, OUTPUTS
+        from ..deploy import CoordinatorRefused
+        if self.coordinator_factory is None or op not in INPUTS:
+            raise ServiceError("protocol")
+        claims = self.coordinator_auth.verify(authorization)
+        validate(document, obj({"schema": ("enum", (SCHEMA,)), "actor": KEY, "request_id": KEY} | INPUTS[op][1]))
+        actor, rid = document["actor"], document["request_id"]
+        a = {k: v for k, v in document.items() if k not in {"schema", "actor", "request_id"}}
+        if (actor not in self.coordinator_actors or ("actors" in claims and actor not in claims["actors"])
+                or rid != request_id("coordinator." + op, actor, a)
+                or (a.get("profile", a.get("request", {}).get("profile", self.contract.profile)) != self.contract.profile)):
+            raise PluginRefused("grant", "refused")
+        with closing(self.coordinator_factory()) as coordinator:
+            try:
+                if op == "active":
+                    result = coordinator.active(a["profile"])
+                elif op == "receipt":
+                    result = coordinator.receipt(a["command"], profile=self.contract.profile)
+                else:
+                    result = coordinator.deploy(a["command"], a["request"])
+            except CoordinatorRefused:
+                raise PluginRefused("refused", "refused") from None
+        validate(result, OUTPUTS[op])
+        return {"schema": SCHEMA, "operation": "coordinator." + op, "request_id": rid, "result": result}
 
     def _plugin(self, op, actor, a, claims):
         cases = ([a["case_id"]] if "case_id" in a else
@@ -521,8 +553,11 @@ class Handler(BaseHTTPRequestHandler):
             # Bounded request consumption permits a clean TLS error response;
             # authenticate before JSON interpretation, plugin/store access or invoke.
             source = self.path.startswith("/source/v1/")
-            (self.server.resource.source_auth if source else self.server.resource.plugin_auth).verify(
-                self.headers.get("Authorization"))
+            authority = (self.server.resource.coordinator_auth if self.path.startswith("/coordinator/v1/") else
+                         self.server.resource.source_auth if source else self.server.resource.plugin_auth)
+            if authority is None:
+                raise Unauthorized()
+            authority.verify(self.headers.get("Authorization"))
             d = json_value(raw)
             result = self.server.resource.dispatch(self.path, self.headers.get("Authorization"), d)
             self.answer(200, result)
@@ -531,7 +566,9 @@ class Handler(BaseHTTPRequestHandler):
         except PluginRefused as exc:
             code = exc.code if exc.code in REFUSALS | {"unknown_result"} else "refused"
             name = self.path.removeprefix("/source/v1/").removeprefix("/v1/")
-            name = "source." + name if self.path.startswith("/source/v1/") else name
+            name = ("coordinator." + self.path.removeprefix("/coordinator/v1/")
+                    if self.path.startswith("/coordinator/v1/") else
+                    "source." + name if self.path.startswith("/source/v1/") else name)
             # d has already passed closed schema/request-id validation before invoke.
             if isinstance(d, dict) and isinstance(d.get("request_id"), str) and len(d["request_id"]) <= 256:
                 self.answer(409, {"schema": SCHEMA, "operation": name, "request_id": d["request_id"], "code": code})

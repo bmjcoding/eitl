@@ -1,0 +1,12 @@
+**
+!deploy/
+!deploy/requirements.txt
+!src/
+!src/eitl/
+!src/eitl/**
+src/eitl/**/__pycache__
+src/eitl/**/*.pyc
+src/eitl/execution.py
+src/eitl/blacksand.py
+src/eitl/operator
+src/eitl/conformance.py

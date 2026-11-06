@@ -30,6 +30,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict
+from functools import partial
 from datetime import datetime
 
 from temporalio.client import (
@@ -148,9 +149,12 @@ async def reconcile(client: Client, register_path, plugin: Callable | None = Non
     so a slow runner never holds up the sweep's safety bookkeeping. Admission
     and worker start pass recover=False: no historical receipt scan."""
     moment = timestamp(now or utc_now())
-    ledger = await asyncio.to_thread(open_ledger, register_path)
+    owner = ThreadPoolExecutor(1, thread_name_prefix="eitl-sweep-owner")
+    async def owned(fn, *args, **kwargs):
+        return await asyncio.get_running_loop().run_in_executor(owner, partial(fn, *args, **kwargs))
+    ledger = await owned(open_ledger, register_path, check_same_thread=True)
     try:
-        effects = await asyncio.to_thread(ledger.effects)
+        effects = await owned(ledger.effects)
         by_key = {e.key: e for e in effects}
         dead, statuses = [], {}
 
@@ -187,35 +191,35 @@ async def reconcile(client: Client, register_path, plugin: Callable | None = Non
                     and submitted.state in ("started", "unknown")
                     and await is_closed(submitted.workflow_id)):
                 # Its answer was lost: ask the receiver again, under the same key.
-                operation = await asyncio.to_thread(PluginSubmit(plugin).recover, ledger, submitted)
+                operation = await owned(PluginSubmit(plugin).recover, ledger, submitted)
             if plugin and operation:
                 def from_receipts(operation=operation, parent=parent):
                     with closing(plugin()) as p:  # the plugin's own store only
                         reconcile_attempts(ledger, parent, p.get_operation(operation))
-                await asyncio.to_thread(from_receipts)
+                await owned(from_receipts)
                 recoverable.append((parent, operation))
             if await is_closed(submitted.workflow_id):
-                for child in await asyncio.to_thread(ledger.effects, workflow_id=submitted.workflow_id):
+                for child in await owned(ledger.effects, workflow_id=submitted.workflow_id):
                     if child.parent == parent and child.state == "started":
                         dead.append((child.key, "claimed, no receipt, and its workflow is closed"))
 
-        marked = await asyncio.to_thread(
+        marked = await owned(
             lambda: [key for key, reason in dead if ledger.mark_unknown(key, reason)])
         # Reservations: released only once seen closed and settled. A request whose
         # workflow can't be found is started (or attached to) under its own id.
-        for _scope, workflow_id in await asyncio.to_thread(ledger.reserved):
+        for _scope, workflow_id in await owned(ledger.reserved):
             if workflow_id.startswith(OUTSIDE_TEMPORAL):
                 # Not Temporal work (a person's request, or a ref move): never started by
                 # id, reconciled through its effects only. Released once everything it did
                 # has settled, or, if it never claimed anything, once its intent is older
                 # than a move's deadline (a sender that late would be refused at its claim).
-                await asyncio.to_thread(ledger.release_settled, workflow_id,
+                await owned(ledger.release_settled, workflow_id,
                                         timestamp((now or utc_now()) - MOVE_DEADLINE))
                 continue
             found = await status(workflow_id)
             if found == "closed":
-                await asyncio.to_thread(ledger.release, workflow_id)
-            elif found == "missing" and (intent := await asyncio.to_thread(ledger.start_intent, workflow_id)):
+                await owned(ledger.release, workflow_id)
+            elif found == "missing" and (intent := await owned(ledger.start_intent, workflow_id)):
                 await _start_by_id(client, workflow_id, intent)
         # Last, and bounded: lost attempt results read back from executor receipts
         # (a late result resolves an unknown; a contained one stops blocking).
@@ -236,10 +240,11 @@ async def reconcile(client: Client, register_path, plugin: Callable | None = Non
                 with closing(Register(register_path, identities=LocalIdentities({}), gates=NoEvidence())) as reg:
                     for check in checks:
                         PluginCheck(plugin).recover(reg, check)
-            await asyncio.to_thread(from_executor)
+            await owned(from_executor)
         return marked
     finally:
-        ledger.close()
+        await owned(ledger.close)
+        owner.shutdown(wait=True)
 
 
 async def sweep_forever(client: Client, register_path, plugin: Callable | None = None, *,
@@ -260,11 +265,12 @@ async def sweep_forever(client: Client, register_path, plugin: Callable | None =
 
 
 def worker(client: Client, activities: Activities, *, task_queue: str = TASK_QUEUE,
-           max_concurrent: int = 8) -> Worker:
+           max_concurrent: int = 8, identity: str = IDENTITY) -> Worker:
     return Worker(client, task_queue=task_queue, workflows=WORKFLOWS,
                   activities=activities.all(),
                   activity_executor=ThreadPoolExecutor(max_workers=max_concurrent),
-                  max_concurrent_activities=max_concurrent, identity=IDENTITY)
+                  max_concurrent_activities=max_concurrent, identity=identity,
+                  graceful_shutdown_timeout=__import__("datetime").timedelta(seconds=10))
 
 
 async def run_worker(client: Client, activities: Activities, register_path, *,
@@ -307,12 +313,11 @@ async def _start(client: Client, register_path, workflow: str, request, *, task_
     await asyncio.to_thread(check_request, request, register_path)
     await reconcile(client, register_path, plugin, recover=False)  # admission: no receipt scan
     intent = {"workflow": workflow, "task_queue": task_queue, "request": asdict(request)}
-    ledger = await asyncio.to_thread(open_ledger, register_path)
-    try:
-        await asyncio.to_thread(ledger.reserve, request.scope, request.workflow_id, intent)
-        intent = await asyncio.to_thread(ledger.start_intent, request.workflow_id)  # the first one's
-    finally:
-        ledger.close()
+    def reserve():
+        with closing(open_ledger(register_path, check_same_thread=True)) as ledger:
+            ledger.reserve(request.scope, request.workflow_id, intent)
+            return ledger.start_intent(request.workflow_id)  # the first one's
+    intent = await asyncio.to_thread(reserve)
     return await _start_by_id(client, request.workflow_id, intent)
 
 
