@@ -39,7 +39,7 @@ def start_worker(tmp_path, address, queue, register, receiver, *, receipts, kill
     path.write_text(json.dumps(config))
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(
         [str(ROOT / "src"), str(ROOT / "examples/refunds"), str(HERE)])}
-    proc = subprocess.Popen([sys.executable, str(HERE / "durable_worker_main.py"), str(path)], env=env,
+    proc = subprocess.Popen([sys.executable, "-B", str(HERE / "durable_worker_main.py"), str(path)], env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return proc, Path(config["marker"]), Path(config["ready"])
 

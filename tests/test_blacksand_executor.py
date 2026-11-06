@@ -61,11 +61,11 @@ class Lab:
     def __init__(self, tmp_path: Path):
         self.dir = tmp_path
         self.receipts = tmp_path / "receipts"
-        subprocess.run([sys.executable, "-I", str(FAKE), "k8s", "setup", f"--receipts={self.receipts}"],
+        subprocess.run([sys.executable, "-I", "-B", str(FAKE), "k8s", "setup", f"--receipts={self.receipts}"],
                        check=True)
 
     def executor(self, **kwargs) -> BlacksandExecutor:
-        return BlacksandExecutor([sys.executable, "-I", str(FAKE)], self.receipts, IMAGE, **kwargs)
+        return BlacksandExecutor([sys.executable, "-I", "-B", str(FAKE)], self.receipts, IMAGE, **kwargs)
 
     def control(self, **values):
         (self.dir / "control.json").write_text(json.dumps(values))
@@ -94,7 +94,7 @@ def lab(tmp_path):
 
 
 def request(key=KEY, *args, inputs=None, **kwargs) -> RunRequest:
-    return RunRequest(run_key=key, command=(sys.executable, "-I", "inputs/prog.py", *args),
+    return RunRequest(run_key=key, command=(sys.executable, "-I", "-B", "inputs/prog.py", *args),
                       inputs={"prog.py": PROG, **(inputs or {})}, **kwargs)
 
 
@@ -524,7 +524,7 @@ def test_allowlist_entries_are_exact_hosts_and_ports(lab, entry):
 
 def test_images_are_pinned_by_digest(lab):
     with pytest.raises(ExecutionError):
-        BlacksandExecutor([sys.executable, "-I", str(FAKE)], lab.receipts, "python:3.14")
+        BlacksandExecutor([sys.executable, "-I", "-B", str(FAKE)], lab.receipts, "python:3.14")
 
 
 # -- egress provenance, per key -------------------------------------------------------
@@ -571,7 +571,7 @@ def test_a_matching_claim_with_no_egress_is_non_blocking_and_nothing_else_is(lab
     assert executor.status("bare").state == "claimed" and executor.status("bare").request_sha256 is None
     assert not non_blocking(executor, request("bare"))
     # An unreadable (unprovisioned) root: blocking.
-    lost = BlacksandExecutor([sys.executable, "-I", str(FAKE)], lab.dir / "elsewhere", IMAGE)
+    lost = BlacksandExecutor([sys.executable, "-I", "-B", str(FAKE)], lab.dir / "elsewhere", IMAGE)
     assert lost.launched(KEY) and not non_blocking(lost, request())
 
 
@@ -707,7 +707,7 @@ def test_a_real_run_that_lost_its_api_after_dispatch_is_unknown(tmp_path):
     """The real substrate publishes a failed record with its objects still there;
     replayed through the real CLI, the executor reports unknown, not failed."""
     receipts = tmp_path / "receipts"
-    subprocess.run([sys.executable, "-I", str(FAKE), "k8s", "setup", f"--receipts={receipts}"], check=True)
+    subprocess.run([sys.executable, "-I", "-B", str(FAKE), "k8s", "setup", f"--receipts={receipts}"], check=True)
     executor = BlacksandExecutor([shutil.which("node"), str(WORKTREE / "src" / "main.ts")], receipts, REAL_IMAGE)
     req = RunRequest(run_key="lost-api", command=("true",), inputs={})
     stage = tmp_path / "stage"
@@ -779,3 +779,111 @@ def test_the_refunds_plugin_on_a_real_cluster(tmp_path):
     assert lost and result["status"] == "succeeded" and result["counts_for_approval"]
     record = plugin._record(result["run_record_id"], "run_record")
     assert record["request_digest"] == plugin._recorded_request(op, "case_002", 0).digest()
+
+
+@pytest.mark.deep
+@pytest.mark.skipif(not (BLACKSAND and os.environ.get("BLACKSAND_KUBECTL")),
+                    reason="EITL_BLACKSAND and BLACKSAND_KUBECTL")
+def test_native_check_loss_and_receipt_disappearance_are_read_only(tmp_path):
+    """Real check result loss, immutable recovery and removal race, with the
+    existing gVisor/floor boundary and full writable workspace access."""
+    if LAB_MARKER is None or not LAB_MARKER.exists() or os.environ.get("EITL_LAB_HELD") != "1":
+        pytest.skip("hold EITL_LAB_MARKER and set EITL_LAB_HELD=1")
+    from refunds.plugin import RefundsPlugin
+    receipts = tmp_path / "receipts"
+    subprocess.run([BLACKSAND, "k8s", "setup", f"--receipts={receipts}"], check=True)
+    executor = BlacksandExecutor([BLACKSAND], receipts, DEEP_IMAGE)
+    target = tmp_path / "target"
+    shutil.copytree(TARGET, target, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    source = (target / "refunds/check_main.py").read_text()
+    probe = '''
+import socket
+probe_socket = socket.socket()
+probe_socket.settimeout(1)
+try:
+    probe_socket.connect(("10.43.0.10", 53))
+    reached = True
+except OSError:
+    reached = False
+finally:
+    probe_socket.close()
+Path("out").mkdir(exist_ok=True)
+Path("out/workspace-access").write_text("full workspace access")
+Path("out/lockdown.json").write_text(json.dumps({"direct_dns_reached": reached}))
+'''
+    source = source.replace('Path("out").mkdir()', 'Path("out").mkdir(exist_ok=True)')
+    source = source.replace('if __name__ == "__main__":', probe + '\nif __name__ == "__main__":')
+    (target / "refunds/check_main.py").write_text(source)
+    p = RefundsPlugin(target, tmp_path / "plugin.sqlite3", identities=IDENTITIES, executor=executor,
+                      execution=ExecutionConfig(interpreter=RUNTIME_PYTHON))
+    base, patches = p.describe()["source_ref"], []
+    real, calls = executor._call, []
+    def lost(cli, *args):
+        answer = real(cli, *args)
+        calls.append(cli)
+        if "run" in cli and "--replay-only" not in cli:
+            return None, b""  # actual successful native check answer lost in transit
+        return answer
+    executor._call = lost
+    result = p.check(patches, base_ref=base, idempotency_key="native-check")
+    assert result["passed"]
+    assert len([c for c in calls if "run" in c and "--replay-only" not in c]) == 1
+    assert len([c for c in calls if "--replay-only" in c]) == 1
+    body = json.loads(p._db.execute("SELECT run_request FROM check_receipts").fetchone()[0])
+    req = p._request_from_body(body, "check/native-check")
+    record, files = executor.read_receipt(req, budget_s=10, binding=body["executor"])
+    assert record.per_run_isolation and record.cleanup == "removed"
+    assert record.sandbox["egress"] == "none" and record.sandbox["canary_reached"] is False
+    assert "gVisor" in record.sandbox["kernel"] and record.sandbox["floor"]
+    assert files["out/workspace-access"] == b"full workspace access"
+    assert json.loads(files["out/lockdown.json"]) == {"direct_dns_reached": False}
+    # A copy of only this isolated receipt models deletion after status; the
+    # original native receipt and plugin result remain retained.
+    copied = tmp_path / "removed-receipts"
+    shutil.copytree(receipts, copied)
+    reader = BlacksandExecutor([BLACKSAND], copied, DEEP_IMAGE,
+                               env={"PATH": os.environ["PATH"],
+                                    "BLACKSAND_KUBECTL": '["/forbidden/no-kubernetes-during-read"]'})
+    assert reader.status(req.run_key, budget_s=10).state == "completed"
+    shutil.rmtree(copied / hashlib.sha256(req.run_key.encode()).hexdigest())
+    with pytest.raises(RunUnknown):
+        reader.read_receipt(req, budget_s=10, binding=body["executor"])
+    assert sorted(x.name for x in copied.iterdir()) == ["READY"]
+    assert p.check(patches, base_ref=base, idempotency_key="native-check") == result
+    # A real plugin process dies after the native runner completed and before
+    # its check record can commit. Recovery under changed settings is read-only.
+    crash = tmp_path / "native-crash.py"
+    crash.write_text("""import os, sys
+from pathlib import Path
+root, target, store, receipts, cli, image, base = sys.argv[1:]
+sys.path[:0] = [str(Path(root)/"src"), str(Path(root)/"examples/refunds")]
+from eitl.blacksand import BlacksandExecutor, RUNTIME_PYTHON
+from eitl.execution import ExecutionConfig
+from eitl.identity import LocalIdentities
+from refunds.plugin import RefundsPlugin
+p = RefundsPlugin(target, store, identities=LocalIdentities({}),
+                  executor=BlacksandExecutor([cli], receipts, image),
+                  execution=ExecutionConfig(interpreter=RUNTIME_PYTHON))
+p._commit_check = lambda *args: os._exit(73)
+p.check([], base_ref=base, idempotency_key="native-crashed-check")
+""")
+    died = subprocess.run([sys.executable, "-I", "-B", str(crash), str(Path(__file__).resolve().parents[1]),
+                           str(target), str(tmp_path / "plugin.sqlite3"), str(receipts), BLACKSAND,
+                           DEEP_IMAGE, base], capture_output=True, timeout=2400)
+    assert died.returncode == 73, died.stderr.decode()
+    changed = BlacksandExecutor([BLACKSAND], receipts, "registry.example/new@sha256:" + "b" * 64,
+                                env={"PATH": os.environ["PATH"],
+                                     "BLACKSAND_KUBECTL": '["/forbidden/no-dispatch-during-recovery"]'})
+    changed.run = lambda *a, **k: pytest.fail("recovery called ordinary dispatch")
+    recovered = RefundsPlugin(target, tmp_path / "plugin.sqlite3", identities=IDENTITIES, executor=changed,
+                              execution=ExecutionConfig(interpreter=("/never/new/python",),
+                                                        allow=("new.example:443",)), model="new-model")
+    assert recovered.check([], base_ref=base, idempotency_key="native-crashed-check") == result
+    assert recovered.check([], base_ref=base, idempotency_key="native-crashed-check") == result
+    recovered.close()
+    (tmp_path / "native-evidence.json").write_text(json.dumps({
+        "check_id": result["id"], "run": record.as_dict(), "dispatches": 1,
+        "check_replays": len([c for c in calls if "--replay-only" in c]),
+        "lockdown": json.loads(files["out/lockdown.json"]), "removed_copy_relaunched": False,
+        "native_process_death_exit": died.returncode, "crashed_check_recovered": True}, indent=2))
+    p.close()

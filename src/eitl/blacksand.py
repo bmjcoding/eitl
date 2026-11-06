@@ -212,14 +212,29 @@ class BlacksandExecutor:
         return True
 
     def run(self, request: RunRequest, *, budget_s: float | None = None) -> tuple[RunRecord, dict[str, bytes]]:
-        """One `k8s run` under the request's key. A completed, quiescent key
-        returns its record and files without launching; otherwise RunUnknown.
-        `budget_s` makes it a read-back (of a key whose receipt is completed): the
-        whole call, its cancellation included, takes at most that long, with a
-        read's short grace. Past it the outcome is RunUnknown."""
+        """Dispatch under the request's key. A budget bounds the call but does
+        not prohibit dispatch. Receipt recovery must use read_receipt."""
+        return self._run(request, budget_s=budget_s, replay_only=False)
+
+    def read_receipt(self, request: RunRequest, *, budget_s: float,
+                     binding: dict | None = None) -> tuple[RunRecord, dict[str, bytes]]:
+        """Bounded, explicitly non-dispatching lookup. Never falls back to run,
+        including with an older CLI that rejects --replay-only. Rebuild the
+        original executor's immutable image settings, never today's defaults."""
+        reader = self
+        if binding is not None and binding != self.describe():
+            if binding.get("substrate") != self.substrate or binding.get("adapter_version") != self.version:
+                raise RunUnknown("the recorded executor binding is unsupported")
+            reader = BlacksandExecutor(self._blacksand, self._receipts, binding["runtime"],
+                                       proxy_image=binding["proxy_image"], env=self._env)
+        return reader._run(request, budget_s=budget_s, replay_only=True)
+
+    def _run(self, request, *, budget_s, replay_only):
         image, inputs, argv_json = self._admitted(request)
         with tempfile.TemporaryDirectory(prefix="eitl-blacksand-") as stage:
             cli = self.run_args(request, stage)
+            if replay_only:
+                cli.append("--replay-only")
             cwd = os.path.join(stage, "cwd")  # the runner starts in an empty directory
             os.mkdir(cwd)
             if budget_s is None:  # a dispatch: the runner's margin, then SIGTERM and its teardown
@@ -233,6 +248,8 @@ class BlacksandExecutor:
             raise RequestChanged("this run key was used for a different request")
         if answer.get("schema") == RUN_SCHEMA:
             return self._from_receipt(request, image, argv_json, inputs, answer)
+        if replay_only:
+            raise RunUnknown("no matching readable receipt; execution remains unknown")
         if self.launched(request.run_key):
             raise RunUnknown("the run key is claimed, or its receipt can't be read, and there is "
                              "no readable record: its outcome is unknown")

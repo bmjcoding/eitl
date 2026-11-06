@@ -48,7 +48,7 @@ from temporalio.service import RPCError, RPCStatusCode
 from temporalio.worker import Worker
 
 from eitl.effects import DIGEST, ID, NAME, OUTSIDE_TEMPORAL, dto, reconcile_attempts
-from eitl.evaluation import PluginSubmit
+from eitl.evaluation import PluginCheck, PluginSubmit
 from eitl.evidence import record
 from eitl.gates import NoEvidence
 from eitl.identity import LocalIdentities
@@ -219,14 +219,23 @@ async def reconcile(client: Client, register_path, plugin: Callable | None = Non
                 await _start_by_id(client, workflow_id, intent)
         # Last, and bounded: lost attempt results read back from executor receipts
         # (a late result resolves an unknown; a contained one stops blocking).
-        if recover and plugin and recoverable:
+        checks = [e for e in effects if e.target == PluginCheck.name and e.request
+                  and e.state in ("started", "unknown")]
+        if recover and plugin and (recoverable or checks):
             def from_executor():
                 with closing(plugin()) as p:
-                    if read_back := getattr(p, "recover_attempts", None):
+                    if read_back := getattr(p, "recover_receipts", None):
+                        read_back(*sorted({op for _, op in recoverable}),
+                                  check_keys=tuple(e.key for e in checks), limit=RECOVER_PER_SWEEP,
+                                  budget_s=RECOVER_BUDGET_S)
+                    elif read_back := getattr(p, "recover_attempts", None):
                         read_back(*sorted({op for _, op in recoverable}), limit=RECOVER_PER_SWEEP,
                                   budget_s=RECOVER_BUDGET_S)
-                        for parent, operation in recoverable:
-                            reconcile_attempts(ledger, parent, p.get_operation(operation))
+                    for parent, operation in recoverable:
+                        reconcile_attempts(ledger, parent, p.get_operation(operation))
+                with closing(Register(register_path, identities=LocalIdentities({}), gates=NoEvidence())) as reg:
+                    for check in checks:
+                        PluginCheck(plugin).recover(reg, check)
             await asyncio.to_thread(from_executor)
         return marked
     finally:

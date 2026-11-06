@@ -122,8 +122,34 @@ class PluginCheck:
                 if refused.code == "unknown_result":
                     raise TargetUnknown() from None
                 raise TargetRefused(refused.code) from None
+        return self._result(check)
+
+    @staticmethod
+    def _result(check):
         return ({"check_id": check["id"], "passed": bool(check["passed"]),
                  "execution_digest": check.get("execution_digest") or ""}, [check])
+
+    def recover(self, register, effect) -> None:
+        """Only a committed positive receipt can resolve the original effect.
+        This path cannot prepare or dispatch a check, even with a missing store.
+        Executor I/O belongs to the shared bounded recovery queue."""
+        request = dto(effect.request, self.request_fields)
+        patch_set = register.record(request["patch_set_id"], "patch_set")
+        if patch_set is None:
+            return
+        with closing(self._plugin()) as plugin:
+            read = getattr(plugin, "read_check", None)
+            if read is None:
+                return
+            try:
+                check = read(idempotency_key=effect.key, budget_s=0, request_digest=digest({
+                    "patches": patch_set["patches"], "base_ref": request["base_ref"]}))
+            except PluginRefused:
+                return  # absence, mismatch and uncertainty are never negative proof
+        result, records = self._result(check)
+        result = dto(result, self.result_fields, "invalid_result")
+        register.ledger.finish(effect.key, "succeeded", result_ref=canonical_json(result).decode(),
+                               records=records)
 
 
 class PluginSubmit:

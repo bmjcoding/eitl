@@ -28,7 +28,7 @@ from pathlib import Path
 GLOBAL = {"--json", "--help", "-h"}
 RUN_OPTIONS = {"agent", "argv", "input", "image", "timeout", "allow", "allow-private", "key", "receipts",
                "out", "route", "model", "grant-model", "repo", "prompt", "prompt-file", "tools-image",
-               "proxy-image", "max-model-requests"}
+               "proxy-image", "max-model-requests", "replay-only"}
 MULTIPLE = {"input", "allow", "allow-private", "route", "grant-model"}
 SANDBOX_RUNTIME = "blacksand-sandbox"
 PROXY_IMAGE = "docker.io/library/node@sha256:8a32c8cf649a49915a66e81e7a609223c708d0adabf288ee3f4077d765542f85"
@@ -61,6 +61,11 @@ def parse(args, known):
         name, eq, value = arg[2:].partition("=")
         if name not in known:
             raise Refused("failed", f"Unknown option '--{name}'")
+        if name == "replay-only":
+            if eq:
+                raise Refused("usage", "--replay-only is boolean")
+            values[name] = True
+            continue
         if not eq:
             if not rest:
                 raise Refused("failed", f"Option '--{name}' needs a value")
@@ -156,6 +161,23 @@ def run(values, as_json):
         raise Refused("failed", f"the receipts root {root} isn't provisioned (no READY marker)")
     key = values["key"]
     out = root / sha256(key)
+    if values.get("replay-only"):
+        if ctl.get("reject_replay"):
+            raise Refused("usage", "Unknown option '--replay-only'")
+        try:
+            claim, record = read_json(out / "claim.json"), read_json(out / "record.json")
+            if not isinstance(claim, dict) or claim.get("schema") != "blacksand.claim/1" or claim.get("key") != key:
+                raise Refused("claimed", "no matching claim")
+            if claim.get("request_sha256") != request:
+                raise Refused("request-changed", "claimed for a different request")
+            if (not isinstance(record, dict) or record.get("schema") != "blacksand.run/1"
+                    or record["run"]["key"] != key or record["run"]["id"] != claim["run_id"]
+                    or record["run"]["request_sha256"] != request
+                    or record["times"]["deadline"] != claim["deadline"]):
+                raise Refused("claimed", "no matching record")
+            return finish(record, as_json)
+        except (OSError, ValueError, KeyError, TypeError):
+            raise Refused("claimed", "unreadable receipt") from None
     try:
         out.mkdir(mode=0o700)
     except FileExistsError:
@@ -187,7 +209,7 @@ def run(values, as_json):
         for path in sorted((workspace / "inputs").rglob("*"), reverse=True):
             path.chmod(0o555 if path.is_dir() else 0o444)
         (workspace / "inputs").chmod(0o555)
-        env = {"PATH": os.defpath, "HOME": str(home), "LC_ALL": "C.UTF-8"}
+        env = {"PATH": os.defpath, "HOME": str(home), "LC_ALL": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
         try:
             if ctl.get("force_timeout"):  # the command runs past its limit, without the wait
                 raise subprocess.TimeoutExpired(argv, timeout)
