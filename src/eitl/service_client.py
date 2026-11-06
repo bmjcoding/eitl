@@ -144,6 +144,15 @@ class ServiceClient:
 
     def call(self, operation, body=None, *, budget_s=None, cancelled=None):
         """Exactly one attempt. An error never proves that a write was unsent."""
+        from .io_work import invoke, limits
+        budget_s, cancelled = limits(budget_s, cancelled)
+        # During web preparation only JSON operands escape the database owner.
+        from .io_work import _CAPTURE
+        capture = _CAPTURE.get()
+        if capture is not None:
+            if budget_s is not None:
+                capture.until = min(capture.until, time.monotonic() + budget_s)
+            return tuple(invoke(self, "call", (operation, body), {}))
         started = time.monotonic()
         timeout = self.timeout_s if budget_s is None else min(self.timeout_s, budget_s)
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
@@ -151,13 +160,27 @@ class ServiceClient:
         until = _Deadline(started + timeout, cancelled)
         if not self._slots.acquire(blocking=False):
             raise ServiceError("admission")
-        sock = None
         try:
             op = self.operations[operation]  # trusted binding only, never a response URL
             data = b"" if body is None else json_bytes(body)
             if len(data) > self.max_bytes or (op.method == "GET" and body is not None):
                 raise ServiceError("protocol")
             token = self._capability()
+            return self.request_json(op.method, op.path, data, {"Authorization": "Bearer " + token, "Content-Type": "application/json"}, until)
+        except ServiceError:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            raise ServiceError() from None
+        finally:
+            self._slots.release()
+
+    def request_json(self, method, path, data, headers, until):
+        """One HTTPS request; fixed callers own endpoint and credential selection.
+        Shared framing, total deadline, byte and cancellation controls also serve
+        the explicitly addressed direct OIDC adapter.
+        """
+        sock = None
+        try:
             raw = socket.socket(socket.AF_INET6 if ":" in self.dial_address else socket.AF_INET, socket.SOCK_STREAM)
             sock = raw
             raw.setblocking(False)
@@ -169,10 +192,9 @@ class ServiceClient:
                 raise ServiceError()
             sock = self._tls.wrap_socket(raw, server_hostname=self.hostname, do_handshake_on_connect=False)
             self._io(sock, until, sock.do_handshake)
-            request = (f"{op.method} {op.path} HTTP/1.1\r\nHost: {self.authority}\r\n"
-                       f"Authorization: Bearer {token}\r\nAccept: application/json\r\n"
-                       f"Content-Type: application/json\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n").encode() + data
-            token = None
+            extra = "".join(k + ": " + v + "\r\n" for k, v in headers.items())
+            request = (f"{method} {path} HTTP/1.1\r\nHost: {self.authority}\r\n" + extra +
+                       f"Accept: application/json\r\nContent-Length: {len(data)}\r\nConnection: close\r\n\r\n").encode() + data
             at = 0
             while at < len(request):
                 sent = self._io(sock, until, lambda: sock.send(request[at:]))
@@ -184,12 +206,11 @@ class ServiceClient:
             return status, json_value(answer)
         except ServiceError:
             raise
-        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        except (OSError, ValueError, TypeError, OverflowError):
             raise ServiceError() from None
         finally:
             if sock is not None:
                 sock.close()
-            self._slots.release()
 
     @staticmethod
     def _wait(sock, until, *, write=False):
@@ -230,6 +251,8 @@ class ServiceClient:
                     raise ServiceError("protocol")
                 receive()
             n = buffer.index(b"\r\n")
+            if n > 8192:
+                raise ServiceError("protocol")
             b = bytes(buffer[:n])
             del buffer[:n + 2]
             return b

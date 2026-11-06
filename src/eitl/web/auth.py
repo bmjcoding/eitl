@@ -31,6 +31,7 @@ other person, resolution fails.
 
 import hashlib
 import secrets
+import sqlite3
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -66,6 +67,7 @@ class Session:
     id: str = field(default_factory=lambda: secrets.token_urlsafe(16))  # a handle, never the cookie
     seen: dict = field(default_factory=dict)  # what this session was shown, oldest first
     signing: dict | None = None  # the signature waiting for its step-up: id, digest, kind, args, ...
+    sid: str | None = None
     step_up: dict | None = None  # its verified sign-in: intent id, attestation id, groups
 
     def saw(self, *key: str) -> None:
@@ -89,6 +91,7 @@ class Flow:
     created: float
     next: str = "/"
     session: str | None = None  # login: the session to end; step-up: the session it belongs to
+    serial: int = 0
     intent: str | None = None  # step-up: the signing intent's id
 
 
@@ -102,6 +105,11 @@ class Sessions:
         self._sessions: dict[str, Session] = {}
         self._flows: dict[str, Flow] = {}
         self._swept = clock()
+        self._serial = 0
+        self._completing = {}
+        self._replays = {}
+        self._revocations = []
+        self.replay_store = None
 
     def _live(self, s: Session, now: float) -> bool:
         return now - s.created < ABSOLUTE and now - s.used < IDLE
@@ -110,10 +118,13 @@ class Sessions:
         now = self._swept = self.clock()
         self._sessions = {k: s for k, s in self._sessions.items() if self._live(s, now)}
         self._flows = {k: f for k, f in self._flows.items() if now - f.created < FLOW_AGE}
+        self._completing = {k: f for k, f in self._completing.items() if now - f.created < FLOW_AGE}
 
     def start(self, **fields) -> str:
         """A new session; the cookie value."""
         self.sweep()
+        if len(self._sessions) >= MAX_FLOWS:
+            raise Busy
         token = secrets.token_urlsafe(32)
         now = self.clock()
         self._sessions[_key(token)] = Session(**fields, csrf=secrets.token_urlsafe(32), created=now, used=now)
@@ -145,18 +156,21 @@ class Sessions:
     def end(self, key: str | None) -> None:
         if key:
             self._sessions.pop(key, None)
+            self._flows = {k: f for k, f in self._flows.items() if f.session != key}
+            self._completing = {k: f for k, f in self._completing.items() if f.session != key}
 
     def begin_flow(self, *, replacing: str | None = None, **fields) -> tuple[str, Flow]:
         """A new flow; its cookie value. The browser's previous flow ends."""
         if replacing:
             self._flows.pop(_key(replacing), None)
         self._due()
-        if len(self._flows) >= MAX_FLOWS:
+        if len(self._flows) + len(self._completing) >= MAX_FLOWS:
             self.sweep()  # full: anything expired since the last sweep goes before anyone is turned away
-        if len(self._flows) >= MAX_FLOWS:
+        if len(self._flows) + len(self._completing) >= MAX_FLOWS:
             raise Busy
         token = secrets.token_urlsafe(32)
-        flow = Flow(**fields, created=self.clock())
+        self._serial += 1
+        flow = Flow(**fields, created=self.clock(), serial=self._serial)
         self._flows[_key(token)] = flow
         return token, flow
 
@@ -169,7 +183,83 @@ class Sessions:
         flow = self._flows.pop(_key(token), None) if token else None
         if flow is None or not isinstance(state, str) or not secrets.compare_digest(flow.state, state):
             return None
-        return flow if self.clock() - flow.created < FLOW_AGE else None
+        if self.clock() - flow.created >= FLOW_AGE:
+            return None
+        self._completing[flow.state] = flow
+        return flow
+
+    def finish_flow(self, flow):
+        self._completing.pop(flow.state, None)
+
+    def flow_live(self, flow, claims):
+        if self._completing.get(flow.state) is not flow or self.clock() - flow.created >= FLOW_AGE:
+            return False
+        return not any(r["provider"] == flow.provider and flow.serial <= r["cutoff"]
+                       and r["iss"] == claims["iss"] and self.matches(r, claims["sub"], claims.get("sid"))
+                       for r in self._revocations)
+
+    @staticmethod
+    def matches(event, sub, sid):
+        return (event.get("sub") is None or event["sub"] == sub) and (
+            event.get("sid") is None or event["sid"] == sid)
+
+    def logout_event(self, provider, claims):
+        """Remember first, then apply. A replay never touches fresh sessions.
+        Tombstones cover every pre-event flow, even one still exchanging a code
+        with unknown sub/sid. Both identifiers must match together.
+        """
+        now = self.clock()
+        replays = {k: exp for k, exp in self._replays.items() if exp > now}
+        revocations = [r for r in self._revocations if r["until"] > now]
+        key = (provider, claims["iss"], claims["jti"])
+        if key in replays:
+            return []
+        if len(replays) >= 4096 or len(revocations) >= 4096:
+            raise Busy
+        if self.replay_store is not None and not self.replay_store.remember(
+                provider, claims["iss"], claims["jti"], claims["exp"] + SKEW, now):
+            return []
+        self._replays = replays | {key: claims["exp"] + SKEW}
+        self._revocations = revocations + [{"provider": provider, "iss": claims["iss"],
+            "sub": claims.get("sub"), "sid": claims.get("sid"), "cutoff": self._serial,
+            "until": now + FLOW_AGE + 60}]
+        return [k for k, s in self._sessions.items() if s.provider == provider and s.iss == claims["iss"]
+                and self.matches(claims, s.sub, s.sid)]
+
+
+class ReplayStore:
+    """Only validated event fingerprints and expiry, on the same database owner.
+    A tiny separate file avoids changing the sealed register's checked schema.
+    Replay protection survives a process restart followed by a fresh login.
+    The in-memory cutoff list need not survive: every old flow/session dies on
+    restart. No token, subject, sid, signing authority or credential is stored.
+    """
+    def __init__(self, path):
+        self.db = sqlite3.connect(path, timeout=0, isolation_level=None)
+        self.db.execute("CREATE TABLE IF NOT EXISTS logout_replays (provider TEXT, issuer TEXT, jti TEXT, "
+                        "expires REAL NOT NULL, PRIMARY KEY(provider, issuer, jti)) WITHOUT ROWID")
+
+    def remember(self, provider, issuer, jti, expires, now):
+        key = hashlib.sha256(jti.encode()).hexdigest()
+        try:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("DELETE FROM logout_replays WHERE expires <= ?", (now,))
+            if self.db.execute("SELECT 1 FROM logout_replays WHERE provider=? AND issuer=? AND jti=?",
+                               (provider, issuer, key)).fetchone():
+                self.db.execute("COMMIT")
+                return False
+            if self.db.execute("SELECT count(*) FROM logout_replays").fetchone()[0] >= 4096:
+                raise Busy
+            self.db.execute("INSERT INTO logout_replays VALUES (?, ?, ?, ?)", (provider, issuer, key, expires))
+            self.db.execute("COMMIT")
+            return True
+        except (sqlite3.Error, Busy):
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise Busy from None
+
+    def close(self):
+        self.db.close()
 
 
 class Attestations:

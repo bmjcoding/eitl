@@ -32,7 +32,7 @@ from . import ledger as ledger_module
 from . import lifecycle as lifecycle_module
 from . import sessions as sessions_module
 from .canonical import canonical_json, digest, digest_bytes
-from .effects import OUTSIDE_TEMPORAL, issue_grant
+from .effects import OUTSIDE_TEMPORAL
 from .evidence import (
     LABELS,
     REGRESSION,
@@ -820,6 +820,7 @@ class Register:
         self._plugins = dict(plugins or {})  # profile -> plugin factory, for sessions
         # None: every signature needs a sign-in attestation; DEVELOPMENT_SIGNING: none do.
         self._signing_policy = signing
+        self._commit_checks = []  # owner-local web revalidation, under the command's write lock
         self._intent = None  # what the signing command running now signs
         self._clock = clock
         self._db = _connect(path, self.lifecycle)
@@ -843,9 +844,23 @@ class Register:
             self._db.execute("COMMIT")
 
     @contextmanager
+    def revalidating(self, check):
+        """A caller's fresh authorization/view check, inside the command lock.
+        No wait is permitted in check or the command. Nested checks compose;
+        ordinary synchronous reference callers need know nothing about them.
+        """
+        self._commit_checks.append(check)
+        try:
+            yield
+        finally:
+            self._commit_checks.pop()
+
+    @contextmanager
     def _tx(self):
         self._db.execute("BEGIN IMMEDIATE")
         try:
+            for check in self._commit_checks:
+                check()
             yield
         except BaseException:
             self._db.execute("ROLLBACK")
@@ -2616,11 +2631,36 @@ class Register:
         """A full-case grant for the session's expert and case only, issued by the
         plugin at most once per request. The token goes to the expert's screen; it
         never enters the register, the transcript or the assistant."""
+        steps = self.grant_full_case_steps(session_id, actor=actor, request_id=request_id)
+        plugin, case = next(steps)
+        try:
+            token = plugin.grant_full_case(case, actor=actor)
+        except Exception as exc:
+            return steps.throw(exc)
+        try:
+            steps.send(token)
+        except StopIteration as done:
+            return done.value
+
+    def grant_full_case_steps(self, session_id: str, *, actor: str, request_id: str):
+        """One durable issuance, with no transaction held during the plugin wait."""
+        from .effects import grant_steps
         with self._snapshot():
             found, who = self._own_session(session_id, actor)
-        with self._plugin(found["profile"]) as plugin:
-            return issue_grant(self.ledger, lambda: plugin.grant_full_case(found["case_id"], actor=actor),
-                               case_id=found["case_id"], actor=who.person, request_id=request_id)
+        steps = grant_steps(self.ledger, case_id=found["case_id"], actor=who.person, request_id=request_id)
+        next(steps)
+        try:
+            with self._plugin(found["profile"]) as plugin:
+                try:
+                    token = yield plugin, found["case_id"]
+                except BaseException as exc:
+                    return steps.throw(exc)
+                try:
+                    steps.send(token)
+                except StopIteration as done:
+                    return done.value
+        finally:
+            steps.close()
 
     # -- triage artifacts other than rulings ------------------------------------------
     # A session whose triage resolved to an answer key correction, an engineering
