@@ -49,15 +49,32 @@ class Level:
 
 
 @dataclass(frozen=True)
+class ProxyRP:
+    origin: str
+    dial_address: str
+    ca_file: str
+    capability_file: str
+    service: str
+    authorization_endpoint: str
+    token_endpoint: str
+    jwks_uri: str
+    discovery_path: str
+    jwks_path: str
+    exchange_path: str
+
+
+@dataclass(frozen=True)
 class Provider:
     name: str
     issuer: str
     client_id: str
-    client_secret: str = field(repr=False)
+    client_secret: str | None = field(repr=False)
     groups_claim: str
     levels: dict[str, Level]
     groups: dict[str, str] | None = None  # group name profiles use -> this provider's claim value
     audiences: frozenset[str] = frozenset()  # audiences trusted besides EITL's client id
+
+    proxy: ProxyRP | None = None
 
     def group_names(self, claim) -> frozenset[str]:
         """The group names a token's groups claim holds, in the profiles' terms."""
@@ -126,7 +143,7 @@ def parse(service: dict, people: dict, *, secrets: dict[str, str], seals: SealKe
         raise ConfigError("public_origin is an origin: scheme, host and port only")
     providers = {}
     for name, p in service["providers"].items():
-        _keys(p, ("issuer", "client_id", "client_secret_file", "levels"), ("groups_claim", "groups", "audiences"),
+        _keys(p, ("issuer", "client_id", "levels"), ("client_secret_file", "proxy", "groups_claim", "groups", "audiences"),
               f"providers.{name}")
         levels = {}
         for level, spec in p["levels"].items():
@@ -135,15 +152,36 @@ def parse(service: dict, people: dict, *, secrets: dict[str, str], seals: SealKe
             if not (built.acr or built.amr):
                 raise ConfigError(f"providers.{name}.levels.{level} lists acr or amr values")
             levels[level] = built
-        if name not in secrets:
+        proxy = None
+        if ("proxy" in p) == ("client_secret_file" in p):
+            raise ConfigError("select proxy or explicit local client-secret transport")
+        if "proxy" in p:
+            from ..service_client import Operation
+            import ipaddress
+            fields = tuple(ProxyRP.__dataclass_fields__)
+            _keys(p["proxy"], fields, where="proxy")
+            if not all(isinstance(v, str) and v for v in p["proxy"].values()):
+                raise ConfigError("invalid proxy RP configuration")
+            proxy = ProxyRP(**p["proxy"])
+            try:
+                ipaddress.ip_address(proxy.dial_address)
+                for path in (proxy.discovery_path, proxy.jwks_path, proxy.exchange_path):
+                    Operation("POST", path)
+                for url in (proxy.origin, proxy.authorization_endpoint, proxy.token_endpoint, proxy.jwks_uri):
+                    _https(url, "proxy")
+            except ValueError:
+                raise ConfigError("invalid proxy RP configuration") from None
+            if name in secrets:
+                raise ConfigError("proxy RP has no client secret")
+        elif name not in secrets:
             raise ConfigError(f"providers.{name}: no client secret")
         groups = p.get("groups")
         if groups is not None and not (isinstance(groups, dict) and all(
                 isinstance(k, str) and k and isinstance(v, str) and v for k, v in groups.items())):
             raise ConfigError(f"providers.{name}.groups maps group names to claim values")
         providers[name] = Provider(name, _https(p["issuer"], f"providers.{name}.issuer"), p["client_id"],
-                                   secrets[name], p.get("groups_claim", "groups"), levels, groups,
-                                   _strings(p.get("audiences", []), f"providers.{name}.audiences"))
+                                   secrets.get(name), p.get("groups_claim", "groups"), levels, groups,
+                                   _strings(p.get("audiences", []), f"providers.{name}.audiences"), proxy)
     if len({p.issuer for p in providers.values()}) != len(providers):
         raise ConfigError("each provider has its own issuer")
     issuers = {p.issuer for p in providers.values()}
@@ -171,6 +209,11 @@ def load(path) -> Config:
         raise ConfigError("the service file names its providers and its people file")
     secrets = {}
     for name, p in service["providers"].items():
+        if "proxy" in p:
+            for field in ("ca_file", "capability_file"):
+                if field in p["proxy"]:
+                    p["proxy"][field] = str(path.parent / p["proxy"][field])
+            continue
         secret = (path.parent / str(p.get("client_secret_file", ""))).read_text().strip()
         if not secret:
             raise ConfigError(f"providers.{name}: the client secret file is empty")

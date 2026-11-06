@@ -73,7 +73,7 @@ class UrllibClient:
     def __init__(self, timeout: float = 10.0):
         self.timeout = timeout
         self.opener = urllib.request.build_opener(
-            NoRedirects(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+            urllib.request.ProxyHandler({}), NoRedirects(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
 
     def _fetch(self, request) -> dict:
         if urlsplit(request.full_url).scheme != "https":
@@ -279,3 +279,52 @@ class Client:
             claims = verify_signature(token, self._key_set(again=True))
         return check_claims(claims, issuer=self.provider.issuer, client_id=self.provider.client_id,
                             nonce=nonce, now=self.clock(), trusted=self.provider.audiences)
+
+
+class ProxyRPClient:
+    """Fixed RP exchange through the shared service client. No confidential secret
+    is accepted. Discovery is checked against trusted mappings before use."""
+
+    def __init__(self, provider, *, redirect_uri, client=None):
+        from ..service_client import Operation, ServiceClient
+        self.provider, self.redirect_uri = provider, redirect_uri
+        p = provider.proxy
+        if p is None or provider.client_secret is not None:
+            raise OidcError("proxy RP configuration required")
+        self.client = client or ServiceClient(origin=p.origin, dial_address=p.dial_address, ca_file=p.ca_file,
+            capability_file=p.capability_file, service=p.service, operations={
+                "rp.discovery": Operation("GET", p.discovery_path), "rp.jwks": Operation("GET", p.jwks_path),
+                "rp.exchange": Operation("POST", p.exchange_path)}, timeout_s=10)
+
+    def _call(self, name, body=None):
+        from ..service_client import ServiceError
+        try:
+            status, answer = self.client.call(name, body)
+            if status != 200 or not isinstance(answer, dict):
+                raise OidcError("provider unavailable")
+            return answer
+        except ServiceError:
+            raise OidcError("provider unavailable") from None
+
+    def get_json(self, url):
+        p = self.provider.proxy
+        if url == self.provider.issuer.rstrip("/") + "/.well-known/openid-configuration":
+            found = self._call("rp.discovery")
+            expected = {"issuer": self.provider.issuer, "authorization_endpoint": p.authorization_endpoint,
+                        "token_endpoint": p.token_endpoint, "jwks_uri": p.jwks_uri}
+            if any(found.get(k) != v for k, v in expected.items()):
+                raise OidcError("provider metadata not configured")
+            return found
+        if url == p.jwks_uri:
+            return self._call("rp.jwks")
+        raise OidcError("provider operation not configured")
+
+    def post_form(self, url, form, *, auth):
+        if (url != self.provider.proxy.token_endpoint or auth != (self.provider.client_id, None)
+                or set(form) != {"grant_type", "code", "redirect_uri", "code_verifier"}
+                or form["grant_type"] != "authorization_code" or form["redirect_uri"] != self.redirect_uri):
+            raise OidcError("provider operation not configured")
+        answer = self._call("rp.exchange", {"code": form["code"], "code_verifier": form["code_verifier"]})
+        if set(answer) != {"id_token"} or not isinstance(answer["id_token"], str):
+            raise OidcError("provider returned no ID token")
+        return answer

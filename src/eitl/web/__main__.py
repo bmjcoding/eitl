@@ -17,7 +17,7 @@ import logging
 import uvicorn
 
 from .app import App
-from .config import load
+from .config import ConfigError, load
 
 
 def _named(spec: str):
@@ -35,8 +35,11 @@ def build(argv=None) -> tuple[App, argparse.Namespace]:
     parser.add_argument("--certfile")
     parser.add_argument("--keyfile")
     args = parser.parse_args(argv)
+    config = load(args.config)
+    if not config.development and any(p.proxy is None for p in config.providers.values()):
+        raise ConfigError("real service mode requires proxy RP transport")
     assistant = _named(args.assistant)() if args.assistant else None
-    return App(load(args.config), _named(args.register), assistant=assistant), args
+    return App(config, _named(args.register), assistant=assistant), args
 
 
 def serve(app: App, *, host: str, port: int, certfile=None, keyfile=None) -> uvicorn.Server:

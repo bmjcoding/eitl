@@ -176,6 +176,8 @@ class PluginSubmit:
                      "case_ids": request["case_ids"], "repeats": request["repeats"],
                      "tier": request["tier"]}, idempotency_key=key)
             except PluginRefused as refused:
+                if refused.code == "unknown_result":
+                    raise TargetUnknown() from None
                 settle_unsent(register.ledger, key)
                 raise TargetRefused(refused.code) from None
         return {"operation_id": operation_id}, []
@@ -194,6 +196,8 @@ class PluginSubmit:
                      "case_ids": request["case_ids"], "repeats": request["repeats"],
                      "tier": request["tier"]}, idempotency_key=effect.key)
             except PluginRefused as refused:
+                if refused.code == "unknown_result":
+                    return None
                 ledger.finish(effect.key, "failed", code=refused.code)
                 settle_unsent(ledger, effect.key)
                 return None
@@ -210,7 +214,8 @@ def drive(register, plugin, *, parent_key: str, operation_id: str,
     """Advance the operation until it is terminal, then reconcile every planned
     attempt's intent from the plugin's receipts and keep the operation view."""
     while True:
-        ran = plugin.run_pending(limit=1, operation_id=operation_id)
+        driver = getattr(plugin, "local_driver", None)
+        ran = driver(limit=1, operation_id=operation_id) if driver else 0
         heartbeat()
         view = plugin.get_operation(operation_id)
         reconcile_attempts(register.ledger, parent_key, view)
