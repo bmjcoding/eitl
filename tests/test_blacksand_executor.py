@@ -159,7 +159,7 @@ def test_a_changed_request_under_a_used_key_is_refused(lab):
     assert lab.launches() == 1 and executor.launched(KEY)
 
 
-# -- F3: the whole EITL request is bound into the substrate's claim -----------------
+# -- the whole EITL request is bound into the substrate's claim -----------------
 
 @pytest.mark.parametrize("change", [
     {"labels": {"operation": "other"}},  # labels never reached the substrate before
@@ -187,7 +187,7 @@ def test_an_unreadable_cli_answer_is_unknown_even_with_a_record_on_disk(lab, cha
         executor.run(replace(original, **change))
 
 
-# -- F2: a terminal outcome needs proven quiescence ---------------------------------
+# -- a terminal outcome needs proven quiescence -------------------------------------
 
 @pytest.mark.parametrize("controls", [
     {"cleanup": {"status": "incomplete", "remaining": ["blacksand-runs/Pod/sabc"], "foreign": []}},
@@ -207,7 +207,7 @@ def test_a_run_without_verified_cleanup_is_unknown_not_failed(lab, controls):
     assert lab.launches() == 1
 
 
-# -- F4: the record must match the immutable claim and be consistent ----------------
+# -- the record must match the immutable claim and be consistent --------------------
 
 def _set(path, value):
     def change(record):
@@ -269,7 +269,7 @@ def test_a_record_that_does_not_match_the_request_is_not_trusted(lab, tamper):
     assert executor.launched(KEY)  # it ran: the caller records unknown
 
 
-# -- F7: no symlink anywhere on the way into the receipt ----------------------------
+# -- no symlink anywhere on the way into the receipt --------------------------------
 
 def test_symlinks_inside_or_at_the_receipt_are_not_followed(lab, tmp_path):
     executor = lab.executor()
@@ -291,7 +291,7 @@ def test_symlinks_inside_or_at_the_receipt_are_not_followed(lab, tmp_path):
         executor.run(request("other"))
 
 
-# -- claims, and F1: status reports facts, never that authority ended ---------------
+# -- claims; status reports facts, never that authority ended ----------------
 
 def test_a_crash_between_claim_and_record_is_unknown_and_never_relaunched(lab):
     executor = lab.executor()
@@ -357,7 +357,7 @@ def test_a_complete_record_without_the_floor_is_unknown(lab):
         lab.executor().run(request())
 
 
-# -- argv, keys and input names as data; F5: the substrate's admission limits ---------
+# -- argv, keys and input names as data; the substrate's admission limits -------------
 
 HOSTILE_ARGV = ["$(id)", "`id`", "; rm -rf ~", "a b", "", "two\nlines\n", '"quoted" \\', "--json", "-h",
                 "--help", "--key=other", "--receipts=/tmp", "--route=anthropic=https://x@k", "é ✓  ",
@@ -458,7 +458,7 @@ def test_hostile_input_names_are_data_or_refused_before_launch(lab):
 
 
 def test_the_request_path_carries_nothing_beyond_the_request_and_the_profile(lab, monkeypatch):
-    """Design §5: no extra mounts, no secrets, no model route unless asked, only the
+    """No extra mounts, no secrets, no model route unless asked, only the
     profile's allowlist, private targets only as exact entries."""
     for name, value in SECRETS.items():
         monkeypatch.setenv(name, value)
@@ -674,7 +674,7 @@ def test_the_substrate_request_digest_is_the_real_one(lab, tmp_path):
 
 @boundary
 def test_a_real_claim_made_with_an_allowlist_is_not_an_empty_policys(lab, tmp_path):
-    """The reviewer's case on the real substrate: a durable claim made under an
+    """On the real substrate: a durable claim made under an
     allowlist, its runner stopped before any API call, no record."""
     executor, allowed = lab.executor(), request(allow=("api.example.com:443",))
     stage = tmp_path / "stage"
@@ -689,11 +689,11 @@ def test_a_paused_sender_is_never_reported_ended(lab, tmp_path):
     """The real runOnce paused after its claim, the runner's clock past the deadline,
     an empty cluster: everything a status can see says the run is over, yet the
     sender then creates its objects and completes. The executor passes on only the
-    facts. (Blacksand's status said `ended: true` here until ff76485.)"""
+    facts."""
     answer = _real("paused", {"dir": str(tmp_path)})
     authority = answer["status"]["authority"]
     assert authority == {"deadline": authority["deadline"], "past_deadline": True, "objects": [],
-                         "foreign": [], "error": None}  # facts only, the contract since ff76485
+                         "foreign": [], "error": None}  # facts only
     assert answer["after"] == {"complete": True, "status": "completed", "creates": 2}
     executor = lab.executor()
     executor._call = lambda *args: (0, json.dumps(answer["status"]).encode())
@@ -838,7 +838,7 @@ Path("out/lockdown.json").write_text(json.dumps({"direct_dns_reached": reached})
     assert files["out/workspace-access"] == b"full workspace access"
     assert json.loads(files["out/lockdown.json"]) == {"direct_dns_reached": False}
     # A copy of only this isolated receipt models deletion after status; the
-    # original native receipt and plugin result remain retained.
+    # original native receipt and plugin result stay in place.
     copied = tmp_path / "removed-receipts"
     shutil.copytree(receipts, copied)
     reader = BlacksandExecutor([BLACKSAND], copied, DEEP_IMAGE,

@@ -253,7 +253,7 @@ def test_a_model_swap_that_moves_outcomes_never_ships_without_the_lead_seeing_ea
     # Queued by hand, as engineering would, without the lead: the build leaves it out.
     reg._db.execute("INSERT INTO decisions (request_id, kind, ref, person, capacity, decision, reason, at) "
                     "VALUES ('forged', 'engineering_queue', ?, 'eng', 'engineer', 'queue', '', 'now')", (run_id,))
-    # The unsealed insert above no longer queues anything. To keep exercising the
+    # The unsealed insert above queues nothing. To keep exercising the
     # build's independent gate, this trusted fixture stamps the queued state while
     # deliberately bypassing the command's gate (never a public signing path).
     queued = reg._decision_rows(kind="engineering_queue", ref=run_id)[-1]

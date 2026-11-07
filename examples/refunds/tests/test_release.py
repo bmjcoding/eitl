@@ -1,4 +1,4 @@
-"""Step 4: the release candidate, end to end on the refunds target, a local bare
+"""The release candidate, end to end on the refunds target, a local bare
 repository standing in for source control, and the real EvidenceGate
 (EITL-29; EITL-14 and EITL-25's shipping as a patch; the release base).
 
@@ -237,7 +237,7 @@ class NamesOldMain(GitShipping):
 
 
 class ClaimsATip(GitShipping):
-    """The reviewer's attack: builds the change for real, then claims old main's
+    """Builds the change for real, then claims old main's
     tree ref for it, so the ruling evaluated on old main seems to fit above it."""
 
     def build(self, register, profile, item, parent):
@@ -260,7 +260,7 @@ def test_a_builder_cannot_claim_what_its_commit_is(tmp_path):
 
 def test_what_a_commit_is_is_derived_never_claimed(tmp_path):
     """A builder can only name a commit; its tree ref and membership are derived
-    through the plugin. Naming old main for the change is caught, and a ruling
+    through the plugin. Naming old main for the change is refused, and a ruling
     evaluated on old main never stacks on the real change commit."""
     shop = Shop(make_world(tmp_path, members=MEMBERS), shipping=NamesOldMain)
     add_case(shop, "case_050")

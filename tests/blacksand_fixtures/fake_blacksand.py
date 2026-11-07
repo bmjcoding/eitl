@@ -1,5 +1,5 @@
 """A stand-in for `blacksand k8s` (Blacksand's substrates/kubernetes: its command
-adapter and receipts, as of Blacksand main ff76485).
+adapter and receipts).
 
 It keeps the CLI contract the executor relies on, with the cluster replaced by
 a local subprocess: the global CLI dropping `--json`, `--help` and `-h` from

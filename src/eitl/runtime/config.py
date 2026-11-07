@@ -167,7 +167,7 @@ def load(path):
             or any(p.proxy is None for p in web.providers.values())
         ):
             raise ConfigError("deployed sign-in and private seals required")
-        # Nested web/people/seal files were consumed exactly once by checked_file.
+        # checked_file consumes the nested web/people/seal files exactly once.
         for p in web.providers.values():
             file_path(base, p.proxy.ca_file)
             file_path(base, p.proxy.capability_file, private=True)

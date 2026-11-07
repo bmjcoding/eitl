@@ -17,8 +17,8 @@ One exception for successors only: a `contained` attempt is an unknown one whose
 receiver showed that its claim was exactly the request recorded before dispatch
 and that the request granted no egress (no allowlist, no model route), so it
 could not have changed anything outside its sandbox. It stays unsettled (it
-never counts, and the evidence it stands behind stays undecided), but it no
-longer blocks successor requests or holds its request's scope. A late result
+never counts, and the evidence it stands behind stays undecided), but it doesn't
+block successor requests or hold its request's scope. A late result
 still resolves it.
 
 An `unknown` resolves only two ways: `performed` (a matching late result, or a
@@ -276,7 +276,7 @@ class Ledger:
             raise LedgerRefused("not_started", f"{key} has no started event")
 
     def mark_unknown(self, key: str, reason: str) -> bool:
-        """A started effect whose activity is no longer live. Idempotent."""
+        """A started effect whose activity is not live. Idempotent."""
         with self._tx():
             last = self._last(key)
             if last and last[0] == "started":

@@ -17,7 +17,7 @@ result is lost, the executor's receipt is read back with exactly that request:
 the dispatcher stores the original result; anyone later appends it as a late
 result to an attempt that is already unknown, which never counts. An unknown
 attempt whose claim is that recorded request, made with no egress, is marked
-contained: it still never counts, but no longer holds back
+contained: it still never counts, but doesn't hold back
 successor work.
 """
 
@@ -62,8 +62,8 @@ ATTEMPT_TIMEOUT_S = 60
 # An attempt's claim belongs to the worker that claimed it for the request's
 # timeout plus the executor's runner allowance (runner_allowance_s: the time
 # its runner may take around the command); executors that don't say get this.
-# After that a claim without a receipt is unknown to everyone, and its owner can
-# no longer store a result as the receipt: a result then is a late one.
+# After that a claim without a receipt is unknown to everyone, and its owner
+# can't store a result as the receipt: a result then is a late one.
 DEFAULT_RUNNER_ALLOWANCE_S = 60
 # Reading a lost result back (status, then an explicit receipt-only read)
 # takes at most this long, cancellation included; within a
@@ -170,8 +170,8 @@ _SCHEMA = (
 
 
 # The store's schema version, kept in SQLite's user_version. A store with any
-# other version (an earlier one, which never set it, or one this code doesn't
-# know) is refused: stores aren't migrated, they're recreated (README).
+# other version (0 when the stamp is missing, or one this code doesn't know) is
+# refused: stores aren't migrated, they're recreated.
 STORE_VERSION = 3
 
 
@@ -735,7 +735,7 @@ class RefundsPlugin:
             {"operation": operation_id, "case": case_id, "repeat": str(repeat)},
         )
         if not self._record_request(operation_id, case_id, repeat, run):
-            return  # no longer this worker's claim: nothing was dispatched
+            return  # not this worker's claim: nothing is dispatched
         record, files = self._executor.run(run)
         if not self._store_result(operation_id, case_id, repeat, record, files):
             # Its claim became unknown while it ran (past its lease): a late result.

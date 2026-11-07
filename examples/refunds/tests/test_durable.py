@@ -238,7 +238,7 @@ SWEEP_ALLOWANCE_S = 15  # the sweep runs every 0.5 s here; the rest is schedulin
 
 
 def test_a_closed_workflow_with_a_lost_completion_becomes_unknown_without_any_restart(tmp_path):
-    """R1: the worker stays up; the workflow is terminated while its activity's
+    """The worker stays up; the workflow is terminated while its activity's
     answer is lost. The periodic sweep marks it unknown, and successors block.
     (The sweep's cadence is unit-tested in test_sweep.py.)"""
     from durable_probe import Step
@@ -280,7 +280,7 @@ def test_a_closed_workflow_with_a_lost_completion_becomes_unknown_without_any_re
 
 
 def test_absence_is_not_proof_while_the_old_sender_may_still_act(tmp_path):
-    """R2: the sender pauses before its outbound call and times out. Nobody can
+    """The sender pauses before its outbound call and times out. Nobody can
     resolve it as not performed while its credential is live, nothing new can
     dispatch, and when the sender resumes, its original key reconciles."""
     from durable_probe import Step

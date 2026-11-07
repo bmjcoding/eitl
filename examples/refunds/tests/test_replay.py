@@ -7,7 +7,7 @@ effect path's failures and timeout, a release candidate fired by its cutoff, an
 expedite, a deploy and an engineering patch's full run; not every future branch.
 Re-record with: EITL_RECORD_HISTORIES=1 uv run --group temporal pytest -m temporal \\
     examples/refunds/tests/test_history_canary.py examples/refunds/tests/test_durable.py -k "canary or noise"
-and, for step 4's: EITL_RECORD_HISTORIES=1 uv run --group temporal pytest -m temporal \\
+and, for the shipping workflows: EITL_RECORD_HISTORIES=1 uv run --group temporal pytest -m temporal \\
     examples/refunds/tests/test_shipping_durable.py
 """
 

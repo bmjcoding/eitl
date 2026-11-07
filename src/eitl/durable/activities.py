@@ -119,7 +119,7 @@ class Activities:
     @activity.defn(name="mark_unknown")
     @bounded
     def mark_unknown(self, activity_id: str) -> bool:
-        """From the workflow's failure path: a started effect it can no longer
+        """From the workflow's failure path: a started effect it cannot
         vouch for. Its outcome is unknown, never assumed."""
         with self._register() as reg:
             return reg.ledger.mark_unknown(_key(activity_id), "the workflow gave up on its activity")

@@ -513,13 +513,15 @@ class EvidenceSource:
 class EvidenceGate:
     """Resolves the ids a subject pins and recomputes everything from them.
 
-    Passes only when the triggering case improves, no required criterion
-    regresses on any non-stale golden case, nothing required is undecided,
-    every invariant passes, every expected answer that differs from the base's
-    is a revision signed for this comparison and materialised, and a tripped
-    tripwire has the lead's clearance (except on the expedited route, where a
-    trip always fails). Missing, expired or inconsistent evidence, and any
-    unsettled effect behind either arm, is undecided.
+    A ruling's gate passes only when the triggering case improves, no required
+    criterion regresses on any non-stale golden case, nothing required is
+    undecided, every invariant passes, every expected answer that differs from
+    the base's is a revision signed for this comparison and materialised, and a
+    tripped tripwire has the lead's clearance (not needed to propose; on the
+    expedited route a trip always fails). Full runs and engineering patches go
+    to release_gate and engineering_gate, which need no improvement. Missing,
+    expired or inconsistent evidence, and any unsettled effect behind either
+    arm, is undecided.
     """
 
     def evaluate(self, gate: str, subject: Mapping, source: EvidenceSource) -> GateResult:

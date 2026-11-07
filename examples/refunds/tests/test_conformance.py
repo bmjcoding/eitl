@@ -1,4 +1,4 @@
-"""Step 2's exit: the conformance kit passes, including canary redaction, and
+"""The conformance kit passes, including canary redaction, and
 fails plugins that leak through any channel or harnesses that don't plant."""
 
 import io
@@ -199,11 +199,10 @@ def _target_with_case_export(tmp_path):
 
 @pytest.mark.parametrize("attack", ["file", "parent", "code", "hard_link", "root"])
 def test_a_symlinked_source_file_or_directory_is_refused_at_ingestion(tmp_path, attack):
-    """The review's leak: prompts/classify.md as a symlink to an export holding a
-    valid prompt and the case file. The plugin used to follow it, pass
-    conformance and hand the canary to the session assistant. A symlinked file,
-    a symlinked directory on the way, or a symlinked code file is now refused
-    before anything is read."""
+    """prompts/classify.md as a symlink to an export holding a valid prompt and
+    the case file, a symlinked directory on the way, a symlinked code file, a hard
+    link or a linked root: each is refused before the linked file is read or exposed, so no canary
+    reaches conformance output or the session assistant."""
     from eitl.execution import LocalExecutor
     from flow import IDENTITIES, LOCAL
     target, export = _target_with_case_export(tmp_path)

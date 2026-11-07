@@ -2,7 +2,7 @@
 target: real sandboxed attempts, the real plugin and gate, a local repository.
 
 The synthetic target's model is part of its tree (refunds/fake_model.py), so a
-model swap here is a code patch to it: the new model no longer recognises "not as
+model swap here is a code patch to it: the swapped-in model doesn't recognise "not as
 described", so those claims read as unclear and go to a person."""
 
 import uuid

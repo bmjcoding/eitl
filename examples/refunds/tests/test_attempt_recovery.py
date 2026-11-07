@@ -126,7 +126,7 @@ def lose_answers(executor, count=1):
     return lost
 
 
-# -- F6: a lost answer, read back with the recorded request ------------------------
+# -- a lost answer, read back with the recorded request ------------------------
 
 def test_a_lost_answer_is_read_back_from_its_receipt_with_the_recorded_request(lab, make_plugin):
     plugin = make_plugin(executor=lab.executor(), execution=FAKE_EXECUTION)
@@ -457,7 +457,7 @@ def test_a_result_that_outlives_its_claims_lease_is_a_late_result(lab, make_plug
 
     def run_while_another_worker_gives_up(request):
         result = real(request)
-        plugin._attempt_unknown(op, "case_001", 0)  # the lease passed meanwhile
+        plugin._attempt_unknown(op, "case_001", 0)  # while this attempt ran, its lease passed
         return result
     plugin._executor.run = run_while_another_worker_gives_up
     plugin.run_pending()
@@ -470,9 +470,9 @@ def test_a_result_that_outlives_its_claims_lease_is_a_late_result(lab, make_plug
 
 @pytest.mark.parametrize("answer", ["delivered", "lost"])
 def test_a_result_after_the_lease_is_never_the_receipt(lab, make_plugin, answer):
-    """F1 (the reviewer's direct_after_lease and readback_after_lease): the claim's
-    lease passes while the run is going, so everyone already reads the attempt as
-    unknown. Its result, delivered or read back, is then late, and never counts."""
+    """The claim's lease passes while the run is going, so everyone already reads the
+    attempt as unknown. Its result, delivered or read back, is then late, and never
+    counts."""
     now = [utc_now()]
     plugin = make_plugin(executor=lab.executor(), execution=FAKE_EXECUTION, clock=lambda: now[0])
     op = submit(plugin)
@@ -536,7 +536,7 @@ def _late(lab, make_plugin):
 
 
 def test_history_and_attempts_cant_be_replaced_from_a_fresh_connection(lab, make_plugin, tmp_path):
-    """F2: a fresh connection (recursive_triggers off), INSERT OR REPLACE with the
+    """A fresh connection (recursive_triggers off), INSERT OR REPLACE with the
     same key, or with an explicit rowid, can't rewrite or erase a row."""
     plugin, op = _late(lab, make_plugin)
     raw = sqlite3.connect(tmp_path / "plugin.sqlite3", isolation_level=None)
@@ -573,7 +573,7 @@ GUARDS = ["attempt_events_follow_the_attempt", "attempt_events_are_never_changed
 
 @pytest.mark.parametrize("guard", GUARDS)
 def test_a_store_whose_guard_was_altered_refuses_to_open(make_plugin, tmp_path, guard):
-    """F3: the store's schema is checked on every open, before anything is written:
+    """The store's schema is checked on every open, before anything is written:
     a guard with its expected name but other SQL is refused, never blessed by name."""
     make_plugin().close()
     raw = sqlite3.connect(tmp_path / "plugin.sqlite3", isolation_level=None)
@@ -604,7 +604,7 @@ def test_a_store_with_a_missing_or_extra_object_refuses_to_open(make_plugin, tmp
 
 
 def test_receipt_recovery_is_bounded_fair_and_short(lab, make_plugin):
-    """F4: at most `limit` per call, each read with a short deadline, the
+    """At most `limit` per call, each read with a short deadline, the
     never-asked first, then the longest-waiting; each one asked backs off."""
     now = [utc_now()]
     plugin = make_plugin(executor=lab.executor(), execution=FAKE_EXECUTION, clock=lambda: now[0])
@@ -636,9 +636,8 @@ def test_receipt_recovery_is_bounded_fair_and_short(lab, make_plugin):
 
 
 def test_the_sweep_commits_its_local_work_before_reading_any_receipt(world, lab):
-    """F4 (the reviewer's sweep_probe): one executor read is held; an unrelated
-    effect past its deadline is already unknown, and the contained attempt already
-    reconciled, while it waits."""
+    """One executor read is held; an unrelated effect past its deadline is already
+    unknown, and the contained attempt already reconciled, while it waits."""
     op = submitted(world)
     lab.control(crash_after_claim=True)
     with closing(world.plugin()) as plugin:
@@ -716,7 +715,7 @@ async def serving(*args, **kwargs):
 
 # -- older stores, read-back budgets and poll order -----------------------------
 
-# The plugin store's schema at 481621a, verbatim: a store an earlier version made.
+# A plugin store schema without a version stamp, verbatim.
 SCHEMA_481621A = (
     'CREATE TABLE IF NOT EXISTS blobs (digest TEXT PRIMARY KEY, data BLOB NOT NULL)',
     'CREATE TABLE IF NOT EXISTS trees (ref TEXT PRIMARY KEY, manifest TEXT NOT NULL)',
@@ -751,8 +750,8 @@ def _contents(path):
 
 
 def test_a_store_made_by_an_earlier_version_is_refused_not_migrated(make_plugin, tmp_path):
-    """N1: no migration (nothing is deployed). A store from 481621a, with settled and
-    in-flight work in it, fails closed with its own message, and is left as it was."""
+    """No migration: an unstamped store, with settled and in-flight work in it,
+    fails closed with its own message and is left unchanged."""
     path = tmp_path / "plugin.sqlite3"
     raw = sqlite3.connect(path)
     for statement in SCHEMA_481621A:
@@ -791,7 +790,7 @@ time.sleep(60)
 
 
 def test_a_stalled_read_is_cancelled_and_killed_within_its_budget(lab, tmp_path):
-    """N2: an actual stalled runner (ignores SIGTERM, a child holds its pipe): a
+    """An actual stalled runner (ignores SIGTERM, a child holds its pipe): a
     status and a replay each end within their whole budget, as no answer."""
     stalled = tmp_path / "stalled_cli.py"
     stalled.write_text(STALLED_CLI)
@@ -806,7 +805,7 @@ def test_a_stalled_read_is_cancelled_and_killed_within_its_budget(lab, tmp_path)
 
 
 def test_every_wait_of_a_read_is_bounded_and_within_its_budget(lab):
-    """N2, at the Popen boundary: no wait is unbounded, and they sum to the budget."""
+    """At the Popen boundary, no wait is unbounded, and they sum to the budget."""
     waits = []
 
     class Stalled:
@@ -828,7 +827,7 @@ def test_every_wait_of_a_read_is_bounded_and_within_its_budget(lab):
 
 
 def test_a_sweeps_receipt_work_ends_within_its_budget(lab, make_plugin):
-    """N2: three lost attempts whose runner stalls on every read; one shared budget."""
+    """Three lost attempts whose runner stalls on every read; one shared budget."""
     plugin = make_plugin(executor=lab.executor(), execution=FAKE_EXECUTION)
     op = submit(plugin, cases=["case_001", "case_002", "case_003"])
     lab.control(crash_after_claim=True)
@@ -849,8 +848,8 @@ def request_r2():
 
 
 def test_an_overdue_retry_is_never_starved_by_arrivals(make_plugin):
-    """N3 (the reviewer's starvation probe): eight new unknowns arrive before every
-    sweep; the old one, polled once and then overdue, is asked at its first due sweep."""
+    """Eight new unknowns arrive before every sweep; the old one, polled once and then
+    overdue, is asked at its first due sweep."""
     now = [utc_now()]
     plugin = make_plugin(clock=lambda: now[0])
     plugin._db.execute("INSERT INTO attempts VALUES ('old', 'case', 0, 'unknown', NULL, NULL, NULL)")
