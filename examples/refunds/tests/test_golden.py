@@ -1,4 +1,4 @@
-"""Step 4: golden set governance on the refunds target, through the real
+"""Golden set governance on the refunds target, through the real
 EvidenceGate (EITL-24, EITL-25, staleness)."""
 
 import sqlite3

@@ -1,4 +1,4 @@
-"""Attempts on the Blacksand Kubernetes substrate (design §5, D9).
+"""Attempts on the Blacksand Kubernetes substrate.
 
 BlacksandExecutor runs each attempt as one `blacksand k8s run --agent command`
 call from the operator-side runner: a process outside the cluster with the
@@ -38,7 +38,7 @@ swapped out, on a suspended laptop) can resume after its deadline on the
 runner's clock, and only then create its proxy and Sandbox. A census taken
 during the pause is empty and proves nothing. Neither does the runner's clock,
 which isn't the cluster's. "Not performed" needs a fence the substrate doesn't
-have yet; until then a claimed attempt stays unknown (design §11 R2).
+provide, so a claimed attempt stays unknown.
 
 Egress, per key. The allowlist is part of each RunRequest (allow,
 allow_private), never this executor's configuration, so whether a key's run had
@@ -82,16 +82,16 @@ SANDBOX_RUNTIME = "blacksand-sandbox"
 # The reserved input that binds the whole EITL request into the substrate's claim.
 REQUEST_INPUT = "eitl_request.json"
 # The attempt runtime by default: python:3.14-slim-trixie (Python 3.14.10), the
-# official image's multi-platform index. Checked from the registry on 2026-11-01:
-# the index's own sha256 is this digest; its linux/amd64 and linux/arm64 manifests'
-# layers hold /usr/local/bin/python3 (-> python3.14), /usr/bin/sh (dash), cat
-# (coreutils 9.7) and GNU tar 1.35, all Essential packages of Debian 13. The
-# substrate's steps need sh, cat and GNU tar in the attempt's image.
+# official image's multi-platform index. The index's own sha256 is this digest;
+# its linux/amd64 and linux/arm64 manifests' layers hold /usr/local/bin/python3
+# (-> python3.14), /usr/bin/sh (dash), cat (coreutils 9.7) and GNU tar 1.35, all
+# Essential packages of Debian 13. The substrate's steps need sh, cat and GNU tar
+# in the attempt's image.
 RUNTIME_IMAGE = ("docker.io/library/python@sha256:"
                  "cd89c30eda26ee911a4611b18680086e0ea42e6f5f8cbe653d07fa7958c9cec8")
 # The interpreter inside RUNTIME_IMAGE, by absolute path (no PATH lookup).
 RUNTIME_PYTHON = ("/usr/local/bin/python3",)
-# The substrate's proxy image (its default at Blacksand ff76485), passed explicitly
+# The substrate's proxy image, passed explicitly
 # so every part of the substrate's request digest is this executor's own.
 PROXY_IMAGE = ("docker.io/library/node@sha256:"
                "8a32c8cf649a49915a66e81e7a609223c708d0adabf288ee3f4077d765542f85")
@@ -493,7 +493,7 @@ def _claim_problem(r, claim, run_key) -> str | None:
 
 
 def _native_problem(r) -> str | None:
-    """record.ts recordProblems (Blacksand ff76485), all of it: a record the
+    """record.ts recordProblems, all of it: a record the
     substrate itself would call malformed, or complete without its evidence."""
     run, times, image, proxy, policy, agent = r["run"], r["times"], r["image"], r["proxy"], r["policy"], r["agent"]
     sandbox, result, command, audit = r["sandbox"], r["result"], r["command"], r["egress"]["audit"]

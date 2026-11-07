@@ -201,7 +201,7 @@ class LocalExecutor:
         env = {"PATH": os.defpath, "HOME": str(workspace), "TMPDIR": str(workspace / "tmp"),
                "LC_ALL": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
         started = utc_now()
-        self._used_keys.add(request.run_key)  # execution starts now
+        self._used_keys.add(request.run_key)  # the key is used from here on
         try:
             done = subprocess.run(
                 list(request.command), cwd=workspace, env=env, stdin=subprocess.DEVNULL,

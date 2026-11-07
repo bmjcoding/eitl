@@ -48,7 +48,7 @@ def test_a_membership_validation_by_hand_neither_approves_nor_blocks(reg):
     assert reg.sign_golden_change(change, actor="ben", request_id=rid())["status"] == "approved"
     with pytest.raises(Refused, match="once"):
         reg.sign_golden_change(change, actor="lee", request_id=rid())
-    # Both people count, or it isn't approved: the proposer no longer an expert here.
+    # Both people count, or it isn't approved: the proposer, its role removed, isn't an expert here.
     reg._identities = LocalIdentities({**IDENTITIES._roles, "ana": {}}, aliases={"ana@sso": "ana"})
     assert {c["id"]: c["status"] for c in reg.golden_changes("refunds")}[change] == "proposed"
 

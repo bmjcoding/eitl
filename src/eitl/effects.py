@@ -103,7 +103,7 @@ class Target(Protocol):
         """('performed', result) | ('absent', None) | (None, None) when it can't tell."""
 
     def authority_ended(self, key: str) -> str | None:
-        """A reference to proof that the old sender can no longer act, or None."""
+        """A reference to proof that the old sender cannot act, or None."""
 
 
 def perform(register, target: Target, key: str, *, scope: str, workflow_id: str,
@@ -150,7 +150,7 @@ def resolve(ledger: Ledger, target: Target, key: str) -> str:
 
     The adapter must be the effect's recorded target. `performed` needs a
     positive read-back whose result passes the target's result shape, as
-    perform's does. `not_performed` needs proof the old sender can no longer
+    perform's does. `not_performed` needs proof the old sender cannot
     act, then a negative read-back; the ledger keeps that proof bound to the
     target, key and request digest. Anything less leaves it unknown.
     """

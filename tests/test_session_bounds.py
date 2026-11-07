@@ -91,7 +91,7 @@ def test_search_stops_at_its_limit_without_building_every_match():
     tracemalloc.stop()
     assert len(found["matches"]) == sessions.MAX_MATCHES and found["more"] is True
     assert [m["line"] for m in found["matches"][:3]] == [1, 2, 3]
-    assert peak < 3_000_000  # the review measured 27.6 MB building all 100,000 rows first
+    assert peak < 3_000_000  # building all 100,000 rows first would take tens of MB
 
 
 @pytest.mark.parametrize("name, arguments", [

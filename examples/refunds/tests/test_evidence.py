@@ -1,4 +1,4 @@
-"""Step 3: evidence, end to end on the refunds target and its plugin, through the
+"""Evidence, end to end on the refunds target and its plugin, through the
 real EvidenceGate (EITL-16, 18, 19, 20, 21, 22, 23, 26, 27)."""
 
 import json
@@ -245,7 +245,7 @@ def test_instability_never_removes_a_regression_at_the_gate(world):
 
 
 def test_a_failing_invariant_blocks_the_ruling_from_reaching_proposed(world):
-    """EITL-16: the closed-account rule no longer matches, so closed accounts get credited."""
+    """EITL-16: the patched closed-account rule doesn't match, so closed accounts get credited."""
     reg = world.register
     good_id, good = evaluated(world, RULING_RULES)
     bad_rules = RULES.replace('when = { account_status = "closed" }', 'when = { account_status = "x" }')

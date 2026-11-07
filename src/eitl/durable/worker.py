@@ -2,7 +2,7 @@
 
 The sweep marks `unknown` every started effect nobody alive can still finish:
 its deadline has passed, its workflow is closed or missing, or its activity is
-no longer pending. Missing or expired history never proves an effect didn't
+not pending. Missing or expired history never proves an effect didn't
 happen. Planned attempts are brought up to date from the plugin's durable
 receipts, whether or not anything is driving them, and an attempt still
 started when its workflow has closed is unknown too. After all of that is
@@ -18,7 +18,7 @@ Starting a workflow: the request is checked field by field (ids, digests,
 enums) and against the register before anything reaches Temporal. The scope is
 then reserved for this logical request in the register, with what it takes to
 start it, so a different request in the same scope is refused until this one
-was seen closed with everything settled; the same request attaches. A start
+is seen closed with everything settled; the same request attaches. A start
 that never arrived is retried under the same id by the next sweep or duplicate,
 never released as if it had run. Every dispatch checks the reservation again.
 """

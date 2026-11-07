@@ -1,7 +1,7 @@
 """Moving refs in source control: each move carries the register's current
 decision, reserved in the same transaction as it is read; it is at most once plus
 unknown, and an unknown is reconciled only by reading the ref back by the
-effect's key, never by moving it again, and never by absence (design 1.3, R2)."""
+effect's key, never by moving it again, and never by absence."""
 
 import multiprocessing
 import threading
@@ -224,7 +224,7 @@ def test_a_sender_killed_before_git_is_settled_not_performed_through_the_move_lo
     sender.join(10)
     assert settle(reg, GitRef(repo, reg.ledger), effect.key) == "not_performed"
     assert repo.ref(BRANCH) is None
-    dropped = reg.drop(ruling, actor="eng", reason="breaks billing")  # no longer fenced
+    dropped = reg.drop(ruling, actor="eng", reason="breaks billing")  # settled, so the ref isn't fenced
     move(reg, GitRef(repo, reg.ledger), "refunds", BRANCH)  # a new attempt, under a new key
     assert repo.ref(BRANCH) == dropped.head["commit"]
 

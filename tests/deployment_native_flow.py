@@ -129,7 +129,7 @@ class Proof:
                 )
 
         self.lab = lab = Lab(self.root / "http", factory=factory, upstream_factory=U)
-        # The real production resource now listens on the Mac LAN address, with
+        # The production resource listens on the host's LAN address, with
         # its configured TLS identity; only the proxy holds its signed JWTs.
         lab.server.shutdown()
         lab.server.server_close()
@@ -1427,7 +1427,7 @@ print(json.dumps({'aes_gcm_authenticated':True,'consistent_register_and_logout':
         proof = json.loads(result.stdout)
         encrypted = n.k("exec", "-n", "eitl-app", "maintenance", "--", "cat", "/tmp/platform.aesgcm").stdout
         (self.root / "platform-backup.aesgcm").write_bytes(encrypted)
-        # Keep both quiesced database artifacts for independent scans/review.
+        # Keep both quiesced database artifacts for independent scans.
         for filename in ("register.sqlite3", "register.sqlite3.web-logout.sqlite3"):
             raw = n.k(
                 "exec", "-n", "eitl-app", "maintenance", "--", "cat", "/state/restored/" + filename

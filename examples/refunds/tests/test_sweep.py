@@ -134,7 +134,7 @@ def test_the_periodic_sweep_survives_a_transient_failure_and_stops_the_worker_if
             task = asyncio.create_task(run_worker(None, None, None, sweep_every=0.01))
             await asyncio.sleep(0.15)
             assert len(calls) > 3 and not task.done()  # it kept sweeping after the failure
-            fail.update(range(len(calls) + 1, len(calls) + 100))  # now it keeps failing
+            fail.update(range(len(calls) + 1, len(calls) + 100))  # from here on every sweep fails
             with pytest.raises(SweepFailed):
                 await asyncio.wait_for(task, 2)
     asyncio.run(main())

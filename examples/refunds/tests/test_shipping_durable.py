@@ -1,4 +1,4 @@
-"""Step 4 on Temporal: the cutoff Schedule firing on the full dev server, the
+"""Shipping on Temporal: the cutoff Schedule firing on the full dev server, the
 release candidate it starts, an engineering patch's full run, the Expedite and
 Deploy workflows, and an unknown deploy blocking the next."""
 

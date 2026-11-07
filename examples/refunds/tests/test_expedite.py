@@ -1,4 +1,4 @@
-"""Step 4: the expedited path (EITL-30), drained deploys and rollback, end to end
+"""The expedited path (EITL-30), drained deploys and rollback, end to end
 on the refunds target with a local repository and the local coordinator."""
 
 from contextlib import closing
@@ -167,7 +167,7 @@ def test_rollback_redeploys_the_prior_build_reverts_the_commit_and_drops_its_rew
 
 
 def test_a_plan_holds_main_from_planning_to_completion(tmp_path):
-    """The reviewer's stale plan: plan A, then try to ship B and come back to A.
+    """A stale plan: plan A, then try to ship B and come back to A.
     While A's plan holds main, B can't be planned, nor can a merge or revert move
     main; once A completes, B's base isn't main any more and it returns to
     validated, so A's old-base build can never be deployed over B's."""
@@ -185,7 +185,7 @@ def test_a_plan_holds_main_from_planning_to_completion(tmp_path):
         shop.expedite(second)
     assert reg.get(second).state == "expedited" and shop.coordinator.active("refunds")["build"] == plan["from_build"]
     assert shop.expedite(first) == "merged"
-    assert shop.expedite(second) == "validated"  # its evidence base is no longer main
+    assert shop.expedite(second) == "validated"  # its evidence base isn't main
     assert shop.coordinator.active("refunds")["build"] == reg.main_head("refunds")["commit"] == plan["build"]["commit"]
 
 
@@ -196,7 +196,7 @@ def test_dispatch_authorizes_again_and_the_coordinator_fences_the_from_build(tmp
     ruling_id, evaluation = evaluated(world, RULING_RULES)
     expedited(reg, ruling_id)
     plan = shop.plan(ruling_id)
-    # Something else is deployed meanwhile: the coordinator now serves another build.
+    # Another build is deployed in between, so the coordinator serves it.
     shop.deploy({"commit": shop.repo.ref(MAIN), "ref": world.base}, command="hotfix")
     other = shop.repo.commit(shop.repo.git("rev-parse", f"{shop.repo.ref(MAIN)}^{{tree}}"), shop.repo.ref(MAIN),
                              "a build the platform didn't plan\n")
