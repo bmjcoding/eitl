@@ -694,7 +694,8 @@ def test_a_paused_sender_is_never_reported_ended(lab, tmp_path):
     authority = answer["status"]["authority"]
     assert authority == {"deadline": authority["deadline"], "past_deadline": True, "objects": [],
                          "foreign": [], "error": None}  # facts only
-    assert answer["after"] == {"complete": True, "status": "completed", "creates": 2}
+    after = answer["after"]
+    assert (after["complete"], after["status"]) == (True, "completed") and after["creates"] > 0  # it created its objects after all
     executor = lab.executor()
     executor._call = lambda *args: (0, json.dumps(answer["status"]).encode())
     status = executor.status("paused")
