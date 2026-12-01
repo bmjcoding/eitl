@@ -23,7 +23,7 @@ Top-level fields are exactly these; missing or unknown fields and other backends
 | `register` | The initialized register file: mode 0600, in a 0700 directory owned by the process user, with its `.web-logout.sqlite3` sibling |
 | `web_file` | Web TOML ([web](web.md#configuration)) without `development`, with `seal_keys_file` and a `proxy` table per provider matching `[proxy]` |
 | `contract_file` | Public JSON exported operator-side with `eitl.runtime.config.contract_document(contract)` |
-| `reader` | The worker's automation identity, `[A-Za-z0-9_.:-]{1,128}`, not a person in the people file |
+| `reader` | The worker's automation identity, `[A-Za-z0-9_.:-]{1,128}`, is separate from the people file |
 | `engineering_directory_file` | `{"profile": "<profile>", "engineers": [...]}`: people from the people file, re-read on every lookup; it grants only the engineer role for background ownership checks, never signing |
 | `[proxy]` | `origin`, numeric `dial_address`, `ca_file`, private `capability_file`, `service` |
 | `[source]` | `backend = "remote-reference"`, `repository` |
@@ -32,16 +32,17 @@ Top-level fields are exactly these; missing or unknown fields and other backends
 | `[temporal]` | `topology = "dedicated-postgresql-1.32.1"`, numeric `address` on port 7233, `server_name`, `namespace = "eitl"`, `ca_file`, `cert_file`, private `key_file` |
 | `[tls]` | `port` (1024 to 65535), `ca_file`, `cert_file`, private `key_file` |
 
-- Paths are absolute or relative to the file naming them. Every file is regular, not group- or
-  other-writable; private files also forbid other access and belong to root or the process user.
+- Paths are absolute or relative to the file naming them. Use regular files and disallow writes
+  by the group and other users. Private files also disallow other access and must belong to root
+  or the process user.
   Projected Secret symlinks work. ConfigMaps use 0444, Secret files 0440 with the Pod's `fsGroup`.
 - The web, people and seal files, seal keys and OIDC client secrets go through one bounded reader
   that checks the opened descriptor (64 KiB, keys 4 KiB). Other files are checked by path before
   their bounded read or use, so deliver all of them on mounts the processes can't write.
 - `remote-reference` is `RemoteRepo`/`RemoteGitRef`/`GitShipping` on one operator bare repository,
   or the operator's `LocalCoordinator`; `responses-proxy` is `ResponsesProvider` with these models.
-- Temporal mTLS proves membership of a private frontend CA, not namespace authorization, so every
-  certificate from that CA must belong to this installation.
+- Temporal mTLS authenticates clients through a private frontend CA. Issue certificates from
+  that CA only to this installation because clients can access the namespace.
 
 ## Initialize
 
@@ -63,8 +64,8 @@ Top-level fields are exactly these; missing or unknown fields and other backends
    private modes; startup performs no migration or copy.
 4. Adopt the membership with three `Register.sign_founding` commands from distinct freshly signed-in
    people including the expert lead, each with its own attestation.
-5. Record `qualify(composition.reviewer, expert_labelled_redacted_set)`; without a pass, labels are
-   withheld and the gate stays blocked.
+5. Record `qualify(composition.reviewer, expert_labelled_redacted_set)`. The reviewer withholds
+   labels and the gate stays blocked until the qualification passes.
 6. Run `check`, then start web and worker; startup never dispatches, moves a ref or makes a ledger.
 
 ## Image and Kubernetes

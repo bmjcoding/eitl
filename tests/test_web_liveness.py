@@ -254,6 +254,17 @@ def test_held_jwks_refresh_is_single_flight_and_cached_key_logout_uses_no_io(liv
         return original(url)
     monkeypatch.setattr(live.idp, 'get_json', held)
     before = live.idp.jwks_fetches
+    shared_refresh = threading.Event()
+    submit = live.app._submit_io
+
+    def observe_submit(work, allowance, control):
+        active = live.app._flights.get(work.key) if work.share else None
+        future = submit(work, allowance, control)
+        if future is active:
+            shared_refresh.set()
+        return future
+
+    monkeypatch.setattr(live.app, '_submit_io', observe_submit)
     callers = [live.browser(), live.browser()]
     callbacks = [live.idp.login(c.get('/login/local').location, sub=sub, claims={'sid': 'device'})
                  for c, sub in zip(callers, ('sub-ana', 'sub-lee'))]
@@ -265,7 +276,7 @@ def test_held_jwks_refresh_is_single_flight_and_cached_key_logout_uses_no_io(liv
     async def scenario():
         tasks = [asyncio.create_task(request(live.app, 'GET', cb, browser=c)) for cb, c in zip(callbacks, callers)]
         await until(entered.is_set)
-        await asyncio.sleep(.05)  # both callers are attached to the one refresh
+        await until(shared_refresh.is_set)
         assert len(live.app._jobs) == 1
         assert (await asyncio.wait_for(request(live.app, 'POST', '/api/auth/backchannel/local', origin=None,
             form={'logout_token': token}), .5)).status == 200

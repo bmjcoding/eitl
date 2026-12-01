@@ -2,8 +2,10 @@
 (not accounts) counted, and the signature recording how its signer signed in."""
 
 import pytest
+from eitl.evidence import TRIPWIRE_REVIEW_REQUIRED, EvidenceGate
+from eitl.gates import Decision, GateResult
 from helpers import build, drive, rid
-from web_support import ISSUER, LEAD, TRIPWIRE_RESULT, Web
+from web_support import ISSUER, LEAD, Web
 
 
 @pytest.fixture
@@ -161,7 +163,7 @@ def test_the_lead_settles_a_dispute_and_clears_a_tripwire_with_step_ups(web):
     assert web.seed.get(disputed).state == "validated"
 
     tripped = drive(web.seed, "proposed", author="ana")
-    web.gate.results["validate"] = TRIPWIRE_RESULT
+    web.gate.results["validate"] = GateResult(Decision.UNDECIDED, (TRIPWIRE_REVIEW_REQUIRED,))
     assert [r["id"] for r in lead.get("/api/profiles/refunds").json()["tripwire_reviews"]] == [tripped]
     lead.get(f"/rulings/{tripped}")
     subject = web.seed.get(tripped).subject_id
@@ -173,12 +175,52 @@ def test_the_lead_settles_a_dispute_and_clears_a_tripwire_with_step_ups(web):
     assert clearance["authentication"]["sub"] == "sub-lee"
 
 
-def test_the_tripwire_queue_reads_the_evidence_gates_own_reason():
-    import inspect
+@pytest.mark.deep
+def test_the_tripwire_queue_reads_the_evidence_gate(tmp_path):
+    from contextlib import closing
+    from dataclasses import replace
 
-    import eitl.evidence
-    from eitl.web.app import TRIPWIRE
-    assert f'"{TRIPWIRE}"' in inspect.getsource(eitl.evidence)
+    from fake_idp import FakeIdP
+    from flow import IDENTITIES, RULING_RULES, create_ruling, evaluate, make_world, pin
+    from web_support import ACCESS, Browser, Now
+
+    from eitl.identity import DEVELOPMENT_SIGNING
+    from eitl.register import Register
+    from eitl.seals import DEVELOPMENT_SEAL
+    from eitl.web.app import App
+
+    world = make_world(tmp_path, access=ACCESS)
+    with closing(world.register) as seed:
+        patches = world.patches(RULING_RULES)
+        ruling_id = create_ruling(world, patches)
+        pin(world, ruling_id, evaluate(world, ruling_id, patches, workflow_id=f"wf-{ruling_id}"))
+        subject = seed.get(ruling_id).subject_id
+        seed.sign(ruling_id, subject_id=subject, capacity="author", decision="approve", actor="ana",
+                  request_id=rid())
+        assert seed.gate_result(ruling_id, "validate").decision is Decision.UNDECIDED
+
+        now = Now()
+        idp = FakeIdP(now)
+        config = replace(Web.config_only(), development=True, seals=DEVELOPMENT_SEAL)
+
+        def open_register(_identities, _signing, seals):
+            # Verify the founding approvals with the same local identities that signed them.
+            return Register(tmp_path / "register.sqlite3", identities=IDENTITIES, signing=DEVELOPMENT_SIGNING,
+                            seals=seals, development=True, gates=EvidenceGate())
+
+        app = App(config, open_register, http=idp, clock=now, monotonic=now)
+        try:
+            browser = Browser(app)
+            start = browser.get("/login/corp")
+            assert start.status == 303
+            assert browser.get(idp.login(start.location, sub="sub-lee", groups=LEAD)).status == 200
+            queue = browser.get("/api/profiles/refunds").json()["tripwire_reviews"]
+            assert [row["id"] for row in queue] == [ruling_id]
+            seed.clear_tripwire(ruling_id, subject_id=subject, actor="lee", reason="expected", request_id=rid())
+            assert seed.gate_result(ruling_id, "validate").decision is Decision.PASS
+            assert browser.get("/api/profiles/refunds").json()["tripwire_reviews"] == []
+        finally:
+            app._pool.submit(app.close).result()
 
 
 def test_the_lead_decides_an_invariant_proposal_with_a_step_up(web):

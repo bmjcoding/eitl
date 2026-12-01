@@ -23,7 +23,7 @@ subject naming that exact version, and one `BEGIN IMMEDIATE` transaction per com
 
 ## The approval verifier
 
-An approval row is a record, not authority. `Register._verify` is the one verifier for ruling
+`Register._verify` verifies recorded approvals for ruling
 signatures, founding adoption, membership changes, revision and engineering sign-offs, artifact
 signatures, release reviews, tripwire clearances, adjudications, invariant decisions and engineering
 queue decisions. A row counts only when:
@@ -71,9 +71,9 @@ verification key makes its receipts stop counting, and losing it loses the abili
 Back up the key configuration separately under the same access controls. Don't re-seal rows or
 accept unsealed approvals.
 
-**Scope.** An HMAC proves issuance by the trusted service, not public authorship. Compromise of the
-key files or the application code is outside this boundary; ordinary SQL inserts with all triggers
-installed are inside it.
+An HMAC verifies issuance by a service whose keys the verifier trusts. The verifier checks
+approvals written through ordinary SQL inserts with all triggers installed. Verification assumes
+the key files and application code stay under the service's control.
 
 **Development.** `DEVELOPMENT_SEAL` works only with `DEVELOPMENT_SIGNING` and `development=True`.
 Its public bytes are refused by `SealKeys` under every id, so configuring them as a real key can't

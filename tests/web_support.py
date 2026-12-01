@@ -14,7 +14,7 @@ from helpers import PLUGINS, PROFILE, Clock, FakePlugin, FakeShipping, new_regis
 from eitl.gates import Decision, GateResult
 from eitl.register import Register
 from test_signing_identity import TEST_SEALS
-from eitl.web.app import TRIPWIRE, App
+from eitl.web.app import App
 from eitl.web.config import parse
 
 ORIGIN = "https://eitl.test"
@@ -35,7 +35,6 @@ PEOPLE = {"principal": [{"issuer": ISSUER, "subject": s, "person": p} for s, p i
 EXPERT, LEAD = ("refunds-experts",), ("refunds-experts", "refunds-leads")
 FULL_CASE = "FULL-CASE-CANARY-7f3e"  # in the plugin's full case only, behind a grant
 GRANT = "GRANT-CANARY-"
-TRIPWIRE_RESULT = GateResult(Decision.UNDECIDED, (TRIPWIRE,))
 
 
 class Now:

@@ -44,8 +44,8 @@ RS256/ES256 keys, algorithm and `kid`, `typ=at+jwt`, exact issuer, a single audi
 subject, finite `iat` and `exp` (lifetime at most 900 s), optional `nbf`, and the required scopes.
 ID tokens and nonce-bearing tokens fail. Actor and case grants come from the resource configuration
 and any narrower signed `actors`/`cases` claims; the plugin still enforces its own roles and grant
-binding. Cookies and forwarded identity headers grant nothing. This is service-asserted actor trust,
-not expert delegation; the trusted issuer rotates resource JWTs to the proxy, never the platform.
+binding. The operator accepts actor claims from the authorized service. Cookies and forwarded
+identity headers grant nothing. The trusted issuer rotates resource JWTs to the proxy.
 
 ## Operator composition
 
@@ -86,7 +86,7 @@ runner, recovery, fixture, admin or generic execute API; remote plugins only pol
 
 A lost call never proves it was unsent. A refused `submit_run`, `check` or `check_status` may follow
 a lost success, so it becomes `unknown_result`; `PluginSubmit` keeps the original effect and its
-child intents, and later reads resolve positive receipts under the same key. Cancelling an operation
+child intents, and later reads resolve positive receipts under the same key. Canceling an operation
 makes all its attempts ineligible for approval. Ref moves stay at most once plus unknown: the operator binds
 the key and request and holds the repository `flock` across the move, repeats read the original
 reflog, and `RemoteGitRef` accepts positive read-back only, so absence stays unknown.

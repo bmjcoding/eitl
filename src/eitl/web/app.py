@@ -41,6 +41,7 @@ from importlib import resources
 from urllib.parse import parse_qsl
 
 from ..canonical import digest
+from ..evidence import TRIPWIRE_REVIEW_REQUIRED
 from ..identity import DEVELOPMENT_SIGNING, EXPERTS, roles_from, signing_intent
 from ..ledger import LedgerRefused
 from ..io_work import Budget, Call, Observations
@@ -52,6 +53,7 @@ from ..seals import DEVELOPMENT_SEAL
 from . import html as H
 from .auth import Acting, Attestations, Busy, ReplayStore, Session, Sessions, WebIdentities, acting
 from .config import Config
+from .errors import HttpError
 from .oidc import Client, HttpClient, OidcError, ProxyRPClient, UrllibClient, pkce
 
 log = logging.getLogger("eitl.web")
@@ -77,8 +79,6 @@ SECURITY_HEADERS = (
     ("x-frame-options", "DENY"),
     ("strict-transport-security", "max-age=31536000"),
 )
-# The evidence gate's reason for a tripped tripwire awaiting the lead (eitl.evidence).
-TRIPWIRE = "the tripwire tripped: pending the expert lead's review"
 NEXT_GATE = {"draft": "propose", "proposed": "validate", "disputed": "validate", "validated": "release",
              "expedited": "expedite", "in_release_candidate": "merge"}
 ACTIONS = {"draft": (("author", "approve"),), "proposed": (("validator", "approve"), ("validator", "reject")),
@@ -88,12 +88,6 @@ _REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{16,64}")
 _NEXT = re.compile(r"/(?!/)[A-Za-z0-9/_.~%-]*")
 FORBIDDEN = {"role", "identity", "step_up", "one_expert", "self_validation"}
 NOT_FOUND = {"unknown_ruling", "unknown_session", "unknown_record", "unknown_profile"}
-
-
-class HttpError(Exception):
-    def __init__(self, status: int, code: str, message: str):
-        super().__init__(message)
-        self.status, self.code = status, code
 
 
 @dataclass
@@ -905,7 +899,7 @@ def queues(app: App, req: Request, profile: str):
         "to_validate": [_brief(r) for r in proposed if r.author != s.person],
         "disputes": [_brief(r) for r in rulings if r.state == "disputed"],
         "tripwire_reviews": [_brief(r) for r in proposed if "expert_lead" in roles
-                             and TRIPWIRE in reg.gate_result(r.id, "validate").reasons],
+                             and TRIPWIRE_REVIEW_REQUIRED in reg.gate_result(r.id, "validate").reasons],
         "invariant_proposals": reg.invariant_proposals(profile),
         "stale_golden_cases": reg.staleness_queue(profile),
         "golden_changes": [c for c in reg.golden_changes(profile) if c["status"] == "proposed"],
@@ -999,7 +993,7 @@ def ruling(app: App, req: Request, ruling_id: str):
     if r.state == "draft" and r.author == s.person:
         forms.append(H.form(H.path("rulings", ruling_id, "review-conflicts"), s.csrf, "Review conflicts again",
                             hidden=hidden))
-    if evidence and TRIPWIRE in evidence["reasons"] and "expert_lead" in roles and s.person:
+    if evidence and TRIPWIRE_REVIEW_REQUIRED in evidence["reasons"] and "expert_lead" in roles and s.person:
         forms.append(H.form(H.path("rulings", ruling_id, "clear-tripwire"), s.csrf,
                             "Clear the tripwire (signs in again)", H.text_input("reason", "Reason", required=True),
                             hidden=hidden))

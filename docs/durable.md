@@ -29,9 +29,8 @@ the reservation and its predecessors in the claim's own transaction.
 ## Activities and history
 
 - Inputs and outputs are typed DTOs whose fields are digests, ids, names, enums, counts or declared
-  patterns. Each activity body is inside one sanitising boundary that lets out only fixed codes,
-  with no cause, context or details; cancellation stays cancellation; the data converter drops stack
-  traces; workers identify as `eitl`, never as a host.
+  patterns. A shared sanitizer emits fixed error codes and omits causes, context, and details.
+  It propagates cancellation. The data converter drops stack traces. Workers identify as `eitl`.
 - Timeouts: effects 60 s start-to-close and 5 min schedule-to-close, 3 attempts; checks 40 min and
   45 min (a 60 s command, the runner's 1800 s allowance, 300 s termination grace and the receipt
   read); deploys 30 min with a 30 s heartbeat and 1 h overall. Timeout values can change compatibly;
@@ -48,8 +47,9 @@ committing its own bookkeeping it reads back at most `RECOVER_PER_SWEEP` (8) los
 within `RECOVER_BUDGET_S` (30 s), most overdue first, with short per-read deadlines and backoff;
 admission and worker start read none.
 
-Ref moves and other `outside-temporal/...` reservations reconcile through their effects, not
-Temporal, and are released once settled or, with nothing claimed, after the move's deadline.
+The sweep reconciles ref moves and other `outside-temporal/...` reservations through the effect
+ledger. It releases a reservation when its effect settles or when the deadline passes without a
+claim.
 
 ## The Blacksand executor
 
@@ -57,7 +57,7 @@ Temporal, and are released once settled or, with nothing claimed, after the move
 run --agent command` call keyed by the run key; the `blacksand.py` docstring states what a receipt
 means. Configuration: `ExecutionConfig(interpreter=RUNTIME_PYTHON, image=RUNTIME_IMAGE)`, where
 `RUNTIME_IMAGE` is `python:3.14-slim-trixie` pinned by digest (with the `sh`, `cat` and GNU `tar`
-the substrate needs) and is the default when a request names no image.
+the runner needs) and is the default when a request names no image.
 
 - **Reads are replay-only.** The plugin records each attempt's full run request before dispatch. A
   lost answer is read back with exactly that request through `read_receipt` (`k8s run
@@ -86,8 +86,7 @@ the substrate needs) and is the default when a request names no image.
   EITL's Pod has no Kubernetes authority.
 - Run `blacksand k8s setup --receipts DIR` once on the runner, on a durable local disk, and give the
   executor the same `DIR`. Use one runner and one receipts root per cluster, and never point a root
-  at another kubeconfig or context: the root is the only record of which keys ran, and a record
-  names the node, not the cluster.
+  at another kubeconfig or context. The receipts root records which keys ran and identifies the
+  node.
 - Never delete receipts. A deleted completed receipt loses its result, which stays unknown.
-- A root without `READY` is ambiguity, not absence: `launched()` answers yes and the attempt is
-  `unknown`.
+- If the root lacks `READY`, `launched()` returns true and the attempt remains `unknown`.

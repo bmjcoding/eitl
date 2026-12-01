@@ -2,29 +2,27 @@
 
 ## Interpretations
 
-Where the spec leaves a choice, EITL reads it this way.
-
 **Lifecycle and signatures**
 - A round is one validator review that ends without agreement; a reasoned rejection and a revision
   both count. The second disagreement since the last agreement disputes at once (`proposed ->
   disputed`); agreement or a lead's return resets the count; a third round is refused. A revision
   offered as the second disagreement isn't applied; its digest is recorded with the dispute.
-- A signature is an attributable approval record, not a public-key signature: authentication proves
-  the person and the HMAC receipt binds the decision to the subject. Independent verification across
-  an untrusted service would need detached signatures over the subject id.
+- A signature records the authenticated person's decision. The HMAC receipt binds the decision
+  to the subject. Independent verification across an untrusted service would need detached
+  signatures over the subject ID.
 - Statement whitespace and the order of a scope dimension's values are display-only; every other
   change is a new version and subject.
 - Target-owned files are TOML; only `lifecycle.yaml` is YAML, read by its strict loader.
-- Engineering actions (build, roll, merge, drop, revert, deploy) aren't expert signatures; the
-  database enforces their edges and the identity adapter decides who may perform them.
+- The database enforces lifecycle transitions for engineering actions such as build, merge,
+  and deploy. The identity adapter determines who can perform them.
 
 **Evidence**
 - k = 1 per arm follows three identical baseline repeats of every planned pair; a contradicted pair
   falls back to the k = 5 / 10 rule.
 - A regression is one case's expected answer, so one revision covers one case and every criterion
   that regressed there.
-- Every gate, the author's propose included, evaluates the full evidence (EITL-19); the tripwire's
-  clearance is needed to validate, release and merge, not to propose.
+- Every gate evaluates the full evidence, including at proposal (EITL-19). A tripped tripwire
+  requires clearance at validation, release, and merge.
 - The tripwire weights each matched case equally; its threshold is the profile's. An unstable
   criterion blocks but never establishes. Any expert in the profile adjudicates a `cannot_judge`
   label, once.
@@ -35,13 +33,13 @@ Where the spec leaves a choice, EITL reads it this way.
 - The platform moves main itself, as the merge button behind the register's checks. The final
   release review is the expert lead's, and merge also needs a passing full run.
 - A triggering case joins in the ruling's own commit; staleness follows the `policy` stamp; every
-  approved ruling files an invariant proposal, and the lead judges whether it draws a bright line.
+  approved ruling files an invariant proposal, and the lead judges whether to accept it.
 - The expedited gate runs at the marks and before the deploy; "ships alone" means its base is main.
 - An engineering patch is evaluated on its release base, so its run shows what this patch moves. A
   moved outcome is a moved value frequency, the direction that shows the lead more cases. A patch
   that moves nothing needs no sign-off.
 - A revert undoes its own commit's change on main as it is and refuses rather than undo later work.
-- "Golden" means a member of the release base's membership, stale or not. A non-golden correction,
+- The release base determines golden membership, which includes stale members. A non-golden correction,
   a ticket and a tolerance are records only.
 
 **Sessions**
@@ -74,7 +72,7 @@ Paths are under `tests/`, or `examples/refunds/tests/` when they start with `ref
 | EITL-01 to 09 sessions, grants, survival and triage | `test_sessions.py`, `refunds/test_session_assistant.py` |
 | Conformance and source ingestion | `refunds/test_conformance.py` |
 | Provenance, ledger and sweep | `refunds/test_provenance.py`, `test_ledger.py`, `refunds/test_sweep.py`, `refunds/test_attempt_effects.py`, `refunds/test_durable.py` |
-| Boring histories and replay | `refunds/test_history_canary.py`, `refunds/test_history_scan.py`, `refunds/test_replay.py` |
+| History contents and replay | `refunds/test_history_canary.py`, `refunds/test_history_scan.py`, `refunds/test_replay.py` |
 | Blacksand executor and recovery | `test_blacksand_executor.py`, `test_receipt_reads.py`, `refunds/test_attempt_recovery.py`, `refunds/test_check_recovery.py` |
 | Deploys and ref moves | `test_deploy.py`, `test_projections.py` |
 | Assistant bounds and isolation | `test_session_bounds.py`, `refunds/test_session_assistant.py` |

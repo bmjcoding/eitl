@@ -6,7 +6,7 @@ import sys
 import tempfile
 import uuid
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from eitl import conformance, golden
@@ -148,7 +148,7 @@ class World:
 
 
 def make_world(root: Path, *, stale=(), seed=None, gate=None, members=GOLDEN, adopted=True,
-               old_stamps=(), min_cases=None, tripwire_pct=None) -> World:
+               old_stamps=(), min_cases=None, tripwire_pct=None, access=None) -> World:
     """A register, and the plugin over a small target. Its founding golden set is
     adopted by three people including the lead, unless `adopted` is false."""
     target = small_target(root, stale=stale, members=members, old_stamps=old_stamps, min_cases=min_cases,
@@ -158,7 +158,10 @@ def make_world(root: Path, *, stale=(), seed=None, gate=None, members=GOLDEN, ad
                         plugins={"refunds": lambda: world.plugin()})
     world = World(root, target, register, seed)
     with closing(world.plugin()) as plugin:
-        register.add_profile(plugin.profile(), conformance_report(target))
+        profile = plugin.profile()
+        if access is not None:
+            profile = replace(profile, access=access)
+        register.add_profile(profile, conformance_report(target))
         world.founding = membership_at(register, plugin, "refunds", plugin.describe()["source_ref"])
     if adopted:
         adopt(register, world.founding)

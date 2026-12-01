@@ -867,6 +867,15 @@ class Register:
             raise
         self._db.execute("COMMIT")
 
+    @contextmanager
+    def preview(self):
+        """Run synchronous preparation under the write lock and roll back all writes."""
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        finally:
+            self._db.execute("ROLLBACK")
+
     def add_profile(self, profile: Profile, conformance) -> None:
         """Register a profile, only with its plugin's passing conformance report at
         the protocol version this platform speaks, for this profile."""
@@ -896,6 +905,20 @@ class Register:
             _check_routing(self._db)  # whether just written or already there
 
     # -- reads -------------------------------------------------------------
+
+    def revision_marker(self) -> tuple[tuple[str, int], ...]:
+        """Read the row counts of the append-only tables in one snapshot.
+
+        An insert on any connection changes the marker, even if it is unrelated
+        to the caller's prepared work.
+        """
+        with self._snapshot():
+            tables = self._db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()
+            return tuple((name, self._db.execute(
+                'SELECT count(*) FROM "' + name.replace('"', '""') + '"'
+            ).fetchone()[0]) for (name,) in tables)
 
     def get(self, ruling_id: str) -> Ruling:
         with self._snapshot():

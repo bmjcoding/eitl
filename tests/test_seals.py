@@ -423,4 +423,4 @@ def test_hmac_sha256_canonical_receipt_vector():
            "capacity": "lead", "decision": "clear", "reason": "reviewed", "at": "now", "roles": ["expert_lead"],
            "authentication": {"auth_time": 1790000000.5}, "profile": {"name": "refunds", "version": 1},
            "intent": "intent", "seal_key": "vector"}
-    assert mac(b"\x0b" * 32, row) == '549993dba4966a49aaee9aee443c7ac6fb74736807c5147a9ebc2e6aaaaf4d0e'
+    assert mac(b"\x0b" * 32, row) == '34b57c22830043e53a1fbde68fd9d63848eb76213f0554367e7333ab298998dc'

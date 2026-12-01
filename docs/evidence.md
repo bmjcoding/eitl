@@ -34,17 +34,17 @@ report at this protocol version. Fixture data is fake: `Test Customer NNN`, emai
 | Arms bound to receipts | Every gate reads arms through `bound_arm`: each operation was submitted by a recorded effect naming the arm's check and kind and ran exactly the planned attempts, and each is graded once from its own execution evidence. `record_arm` applies the same check. |
 | Noise floor | `NoiseFloor` runs the reference against itself. A criterion that classifies anything but unchanged or undecided against itself is unstable: its regressions still fail; its improvements and unchanged results are undecided. |
 | Reviewer | An LLM judge behind `ModelProvider` labels each regressed case `intended`, `real` or `cannot_judge`. Labels stay withheld until a passing qualification (zero real-called-intended, no missing labels) is bound to its model, prompt and version. |
-| Signing a regression away | An expert adjudicates only a `cannot_judge` label. The author, then a different expert, sign a revision manifest for one case covering every criterion that regressed there; the register derives what it authorises from the evaluation itself. The plugin materialises it as a new answer-key tree only with both signatures; both arms are regraded from retained artifacts; pinning the result is a new subject in draft. A `real` regression can't be signed away; reverting the tree change restores the old expected value. |
+| Expected-answer revisions | An expert can adjudicate only a `cannot_judge` label. The author and then a different expert sign a revision manifest for one case. The register checks that it covers every criterion that regressed on that case. The plugin materializes a new answer-key tree after both signatures. The evaluation regrades both arms from retained artifacts. Pinning the result creates a new approval subject in draft. A `real` regression blocks the gate. Reverting the tree change restores the prior expected answer. |
 | Cached tiers | A `cached` request runs every attempt and records `reuse unavailable: dependencies not demonstrated`. |
 | Tripwire | The largest shift in any value's share of the profile's `tripwire_outcome` field between the arms, each matched case weighted equally. Past `tripwire_max_shift_pct` it trips, and with nothing to compare it trips. It needs the expert lead's clearance to validate, release or merge, and always refuses the expedited route. |
 
 **`EvidenceGate`** resolves every id a subject pins and recomputes classification over the whole
 required plan (non-stale golden cases plus the triggering case, times every required criterion). For
 a ruling it passes only when the triggering case improves, nothing required regresses or is undecided,
-the check and every invariant pass, a tripped tripwire has the lead's clearance (not needed to
-propose; `expedite` always refuses a trip), and every expected answer
-that differs from the base's answer key is a revision signed for this comparison and materialised in
-the key used. The base is the reference check's own tree, which the candidate check shares. Missing,
+the check and every invariant pass, and the key used contains a revision signed for this
+comparison for every changed expected answer. A tripped tripwire blocks validation, release, and
+merge until the lead clears it. Proposal can proceed with a tripped tripwire. Expedite always
+requires an untripped tripwire. The base is the reference check's own tree, which the candidate check shares. Missing,
 expired, duplicated or inconsistent evidence, and any started or unknown effect behind the
 evaluation or either arm, is undecided. Only `pass` lets a command proceed.
 

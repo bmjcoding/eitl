@@ -43,6 +43,7 @@ CRITERION_FIELDS = ("id", "role", "definition", "evidence", "scope", "acceptance
 POLICY_FIELDS = ("version", "k_rule", "tripwire_outcome", "tripwire_max_shift_pct",
                  "max_evidence_age_days", "criteria")
 PENDING = "pending"  # a definition that doesn't resolve yet; it can't establish readiness
+TRIPWIRE_REVIEW_REQUIRED = "the tripwire tripped: pending the expert lead's review"
 REUSE_UNAVAILABLE = "reuse unavailable: dependencies not demonstrated"
 
 
@@ -652,7 +653,7 @@ class EvidenceGate:
             if gate == "expedite":
                 failed.append("the tripwire tripped; an expedited ruling can't ship past it")
             elif gate != "propose" and not source.tripwire_cleared(digest(dict(subject))):
-                undecided.append("the tripwire tripped: pending the expert lead's review")
+                undecided.append(TRIPWIRE_REVIEW_REQUIRED)
 
     @staticmethod
     def _expected_values(ctx, arms, need, source, failed):

@@ -1,10 +1,8 @@
 # Golden governance and shipping
 
-The register decides; source control and the deploy coordinator follow. What goes into a release,
-what a commit is (its tree ref and membership), what a full run compared and what an expedite
-deploys are derived from records or through the configured source-control boundary, never from a
-list or claim a caller supplies. Module docstrings: `golden.py`, `release.py`, `git.py`,
-`deploy.py`.
+The register derives release contents, commit tree refs and membership, full-run comparisons,
+and expedited builds from stored records and the configured source-control interface. Source
+control and the deploy coordinator carry out the resulting commands.
 
 ## Golden membership
 
@@ -78,7 +76,7 @@ evaluation, gate, release and deploy machinery.
 
 - **Opening.** `open_engineering_patch(profile, kind=..., summary=..., patches=[...])`: `code`
   patches inside `engineering_allowlist`, outside the experts' `patch_allowlist` and `config/eitl/`,
-  checked again at queue, build and merge and by trigger. Opening is authoring, not a signature.
+  checked again at queue, build and merge and by trigger. An engineer can open a patch without signing.
 - **Run and gate.** `EngineeringRun` compares the release base (main plus what stacks below the
   patch) with the patch on it over every non-stale governed case, graded against the base's answer
   key. The gate needs checks of exactly that base and patch, passing invariants, nothing required

@@ -1,7 +1,6 @@
 # The web service
 
-`eitl.web` (group `web`) serves pages and a JSON API over the register's commands and reads, and
-decides nothing about rulings. The docstrings of `web/app.py`, `web/auth.py` (sessions, flows,
+`eitl.web` (group `web`) serves pages and a JSON API over the register's commands and reads. The docstrings of `web/app.py`, `web/auth.py` (sessions, flows,
 attestations), `web/oidc.py` (ID-token rules), `web/config.py` and `web/work.py` hold the details.
 
 ## Configuration
@@ -81,8 +80,9 @@ spans a wait. An unrelated register commit during preparation can return 409.
 | Cancellation | checked at most every 100 ms; disconnect and shutdown discard late results |
 | Shutdown | uvicorn graceful allowance 5 s |
 
-Local reference plugins run on the owner. A custom synchronous assistant or adapter must be trusted
-finite work, since a blocking function can't be cancelled; the deployed CLI requires `ProxyRPClient`.
+Local reference plugins run on the owner thread. A synchronous assistant or adapter must return
+in finite time because the server cannot cancel a blocking function. The deployed CLI requires
+`ProxyRPClient`.
 
 ## Back-channel logout
 
